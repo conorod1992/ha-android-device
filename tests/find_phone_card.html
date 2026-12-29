@@ -10,7 +10,11 @@
       if (!ok) throw Error(message);
     };
     const type = "android-device-control-find-phone";
+    assert(!customElements.get(type), "Wait for the HA frontend registry");
+    customElements.define("home-assistant", class extends HTMLElement {});
+    await Promise.resolve();
     const Card = customElements.get(type);
+    assert(Card, "Register after HA starts");
     assert(
       window.customCards.some((entry) => entry.type === type),
       "Card picker entry",
