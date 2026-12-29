@@ -125,7 +125,7 @@ async def test_normal_and_urgent_notification_services_return_dispatch_status(
     assert hass.services.calls[-1][2]["data"] == {
         "channel": "Urgent",
         "importance": "high",
-        "ttl": 1,
+        "ttl": 3_600_000,
         "priority": "high",
     }
 
@@ -544,7 +544,10 @@ async def test_dedicated_ble_actions_match_generic_command(
         (
             "clear_notification",
             {"tag": "alarm"},
-            {"message": "clear_notification", "data": {"tag": "alarm"}},
+            {
+                "message": "clear_notification",
+                "data": {"tag": "alarm", "priority": "high", "ttl": 86_400_000},
+            },
         ),
         (
             "remove_notification_channel",
@@ -1201,3 +1204,35 @@ async def test_intentional_commands_and_spoken_text_still_work(hass):
     result = await call_action(hass, "speak", {"message": "clear_notification"})
     assert result["message"] == "TTS"
     assert result["data"]["tts_text"] == "clear_notification"
+
+
+@pytest.mark.parametrize("service", ["notify", "notify_urgent"])
+@pytest.mark.parametrize(
+    ("extra", "ttl"),
+    [
+        ({"expires_after": "00:10:00"}, 600_000),
+        ({"expires_after": {"days": 28}}, 2_419_200_000),
+        ({"data": {"ttl": 42000}}, 42000),
+        ({"data": {"ttl": 0}}, 1),
+    ],
+)
+async def test_offline_delivery_windows(hass, service, extra, ttl):
+    body = await call_action(hass, service, {"message": "Offline", **extra})
+    assert body["data"]["ttl"] == ttl
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"expires_after": 0.1},
+        {"expires_after": {"days": 29}},
+        {"expires_after": 60, "data": {"ttl": 100}},
+        {"data": {"ttl": True}},
+        {"data": {"ttl": -2}},
+        {"data": {"ttl": 2_419_200_001}},
+    ],
+)
+async def test_invalid_offline_delivery(hass, extra):
+    with pytest.raises((vol.Invalid, ServiceValidationError)):
+        await call_action(hass, "notify_urgent", {"message": "Offline", **extra})
+    assert not hass.services.calls

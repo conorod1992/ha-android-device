@@ -530,6 +530,8 @@ notify:
     delivery_options:
       collapsed: true
       fields:
+        expires_after: &offline_delivery
+          selector: {duration: {enable_day: true}}
         channel:
           selector:
             text:
@@ -589,6 +591,7 @@ notify_urgent:
     delivery_options:
       collapsed: true
       fields:
+        expires_after: *offline_delivery
         channel:
           default: Urgent
           selector:

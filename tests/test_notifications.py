@@ -121,7 +121,7 @@ def test_normal_and_urgent_notification_payloads() -> None:
             "timeout": 600,
         },
     }
-    assert urgent["data"] | {"ttl": 1, "priority": "high"} == urgent["data"]
+    assert urgent["data"] | {"ttl": 3_600_000, "priority": "high"} == urgent["data"]
 
 
 def test_action_validation_normalizes_and_rejects_unsafe_choices() -> None:
@@ -382,7 +382,7 @@ async def test_acknowledgement_repeats_immediately_then_stops_at_maximum(
     assert session.attempts_sent == 3
     assert len(recorder.calls) == 3
     assert manager.acknowledgements == {}
-    assert all(call[1]["data"]["ttl"] == 1 for call in recorder.calls[:3])
+    assert all(call[1]["data"]["ttl"] == 3_600_000 for call in recorder.calls[:3])
     assert session.action_token in manager.stale_acknowledgements
 
 
@@ -400,7 +400,7 @@ async def test_acknowledgement_action_cancels_and_clears(phone: AndroidTarget) -
     assert manager.acknowledgements == {}
     assert recorder.calls[-1][1] == {
         "message": "clear_notification",
-        "data": {"tag": "door", "priority": "high", "ttl": 1},
+        "data": {"tag": "door", "priority": "high", "ttl": 86_400_000},
     }
     assert hass.bus.fired[-1][0] == EVENT_NOTIFICATION_ACKNOWLEDGED
     assert hass.bus.fired[-1][1]["attempts"] == 1

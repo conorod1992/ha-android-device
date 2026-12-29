@@ -225,7 +225,7 @@ The integration includes friendly actions for most supported tasks.
 | Action | What it does |
 | --- | --- |
 | `notify` | Send a normal Android notification |
-| `notify_urgent` | Request immediate/high-priority delivery |
+| `notify_urgent` | Send a high-priority message with a bounded offline delivery window |
 | `prompt` | Send a notification with custom buttons |
 | `ask_yes_no` | Send a Yes/No notification |
 | `ask_choice` | Send a notification with up to three choices |
@@ -426,7 +426,7 @@ data:
 
 ### Urgent notification
 
-`notify_urgent` asks the Companion App for immediate/high-priority delivery.
+`notify_urgent` requests high priority. If the phone is offline, cloud push can hold the message for one hour by default. Change that window with `expires_after` on either `notify_urgent` or `notify`. Ordinary notifications otherwise keep the push provider's default. Use a duration from one second to 28 days. `timeout` controls how long a notification stays visible **after** it arrives.
 
 ```yaml
 action: android_device_control.notify_urgent
@@ -435,6 +435,7 @@ data:
   title: Water leak
   message: Check the utility room.
   tag: water-leak
+  expires_after: "02:00:00"
 ```
 
 This does **not** override Android's notification-channel settings, force maximum volume, or bypass manufacturer restrictions.

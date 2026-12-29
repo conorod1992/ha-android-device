@@ -1,4 +1,10 @@
-# Moving from Android Device Control 2.x to 3.0
+# Upgrading Android Device Control
+
+## From 3.0 to 3.1
+
+Urgent notifications now queue in cloud push for one hour by default. Use `expires_after` to choose a different window, or `data: {ttl: 0}` for immediate-only requests. Each repeating alert attempt can wait for one interval. Notification clears can queue for up to 24 hours. Review [delivery and tag reuse](COMPATIBILITY.md) if you reuse tags across automations.
+
+## From 2.x to 3.0
 
 Upgrade in place. Keep your existing Mobile App registrations and Android Device Control entry. You do not need to recreate the integration or map notify services. Dashboard entities are off by default. The [Find phone card](FIND_PHONE_CARD.md) appears in the card picker independently. Refresh your dashboard after upgrading. Existing dashboard layouts stay unchanged.
 
@@ -17,7 +23,7 @@ Upgrade in place. Keep your existing Mobile App registrations and Android Device
 | `send_broadcast_intent` | Set `package_name`. Remove `uri` and `mime_type`. Companion ignores these in broadcasts. Use `launch_activity` only if the receiving app documents an activity contract. |
 | `turn_screen_on` | Omit `keep_screen_on` to leave the Companion setting unchanged. Set `keep_screen_on: false` explicitly if you used the old wake command to reset it. |
 | A Wear OS watch | Check the reported device capabilities. Move phone-only commands, questions and receipt requests to an Android phone or tablet. |
-| Urgent notifications, speech and Find Phone | The integration requests immediate delivery. An offline phone may miss the request. Use a normal notification for messages that should be queued. |
+| Urgent notifications, speech and Find Phone | In 3.0.0 an offline phone may miss all three. From 3.1, urgent notifications can queue. Speech and Find Phone remain time-sensitive. |
 
 ## Replace removed actions
 

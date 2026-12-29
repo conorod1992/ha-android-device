@@ -26,10 +26,38 @@ from custom_components.android_device_control.notifications import (
 )
 
 from .test_find_phone import options
-from .test_notifications import FakeHass, Recorder
+from .test_notifications import FakeHass, Recorder, ack_options
 
 PHONE = AndroidTarget("phone", "Pixel", "webhook-phone", "mobile_app_pixel")
 RELAY = os.environ.get("ADC_RELAY_PATH")
+
+
+async def _transform(recorder):
+    script = """
+        const relay = require(process.argv[1]);
+        const bodies = JSON.parse(require('fs').readFileSync(0,'utf8'));
+        console.log(JSON.stringify(bodies.map(body=>relay.createPayload({body}).payload)));
+    """
+    node = shutil.which("node")
+    assert node
+    assert RELAY
+    proc = await asyncio.create_subprocess_exec(
+        node,
+        "-e",
+        script,
+        str(Path(RELAY).resolve()),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+    )
+    bodies = [
+        {**body, "registration_info": {"webhook_id": target.webhook_id}}
+        for target, body in recorder.calls
+    ]
+    output, _ = await asyncio.wait_for(
+        proc.communicate(json.dumps(bodies).encode()), 10
+    )
+    assert proc.returncode == 0
+    return json.loads(output)
 
 
 @pytest.mark.skipif(not RELAY, reason="Set ADC_RELAY_PATH to the pinned relay as in CI")
@@ -74,32 +102,33 @@ async def test_official_cloud_transform_round_trip(monkeypatch):
     finder = FindPhoneManager(hass, recorder.send)
     await finder.async_start(PHONE, options(sound_mode="tts", flashlight=True))
     await finder.async_shutdown()
-    script = """
-        const relay = require(process.argv[1]);
-        const bodies = JSON.parse(require('fs').readFileSync(0,'utf8'));
-        console.log(JSON.stringify(bodies.map(body=>relay.createPayload({body}).payload)));
-    """
-    node = shutil.which("node")
-    assert node
-    assert RELAY
-    proc = await asyncio.create_subprocess_exec(
-        node,
-        "-e",
-        script,
-        str(Path(RELAY).resolve()),
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
+    await manager.async_start_acknowledgement(PHONE, ack_options(repeat_interval=300))
+    await manager.async_stop_acknowledgement(PHONE, "door")
+    await manager.async_deliver_display(
+        PHONE,
+        notification_payload(
+            {"message": "Custom", "data": {"ttl": 120000}}, urgent=True
+        ),
+        urgent=True,
     )
-    bodies = [
-        {**body, "registration_info": {"webhook_id": target.webhook_id}}
-        for target, body in recorder.calls
-    ]
-    output, _ = await asyncio.wait_for(
-        proc.communicate(json.dumps(bodies).encode()), 10
-    )
-    assert proc.returncode == 0
-    urgent, reply, progress, live, wake, torch, control, speech = json.loads(output)
-    for result in (urgent, wake, torch, control, speech):
+    (
+        urgent,
+        reply,
+        progress,
+        live,
+        wake,
+        torch,
+        control,
+        speech,
+        alert,
+        clear,
+        custom,
+    ) = await _transform(recorder)
+    assert alert["android"] == {"ttl": 300_000, "priority": "high"}
+    assert clear["android"] == {"ttl": 86_400_000, "priority": "high"}
+    assert custom["android"] == {"ttl": 120_000, "priority": "high"}
+    assert urgent["android"] == {"ttl": 3_600_000, "priority": "high"}
+    for result in (wake, torch, control, speech):
         assert result["android"] == {"ttl": 1, "priority": "high"}
     assert "command" not in wake["data"]
     assert reply["data"]["action_1_behavior"] == "textInput"

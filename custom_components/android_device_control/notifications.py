@@ -31,7 +31,7 @@ from .const import (
     NOTIFICATION_ACTION_PREFIX,
 )
 from .device import AndroidTarget
-from .notification_payloads import receipt_fields, receipt_id
+from .notification_payloads import CLEAR_DELIVERY, receipt_fields, receipt_id
 from .runtime import (
     DISPATCH_CONTEXT,
     SessionLocks,
@@ -483,6 +483,34 @@ class NotificationManager:
         await self._async_save()
         return session
 
+    async def async_deliver_display(
+        self, target: AndroidTarget, body: dict[str, Any], *, urgent: bool
+    ) -> dict[str, Any]:
+        """Do not let unavailable session storage suppress a one-off urgent alert."""
+        data = body.get("data", {})
+        try:
+            if data.get("confirmation"):
+                session = await self.async_send_confirmed(target, body, data.get("tag"))
+                return {"session_id": session.session_id}
+            await self.async_send_notification(target, body)
+        except _SessionLoadError:
+            if not urgent:
+                raise
+            ensure_running(self._closing)
+            # Never guess who owns an existing tag. A resumed alert or its
+            # cleanup must not overwrite the emergency fallback notification.
+            isolated = dict(data)
+            isolated.pop("confirmation", None)
+            if "tag" in isolated:
+                isolated["tag"] = f"adc_urgent_{uuid4().hex}"
+            _LOGGER.warning(
+                "Session storage unavailable. Sending urgent notification "
+                "independently without replacement or receipt tracking"
+            )
+            await self._send(target, {**body, "data": isolated})
+            return {"session_tracking": False, "tag": isolated.get("tag")}
+        return {}
+
     async def async_send_notification(
         self,
         target: AndroidTarget,
@@ -791,7 +819,10 @@ class NotificationManager:
             "tag": session.options.tag,
             "channel": channel,
             "importance": "high",
-            **IMMEDIATE_DELIVERY,
+            # Each attempt can queue until its successor is due. Avoid piling
+            # up stale copies or expiring the last attempt at dispatch.
+            "priority": "high",
+            "ttl": int(session.options.repeat_interval * 1000),
             "sticky": "true",
             "actions": [
                 {
@@ -1089,7 +1120,7 @@ class NotificationManager:
         try:
             await self._send(
                 target,
-                payload("clear_notification", {**IMMEDIATE_DELIVERY, "tag": tag}),
+                payload("clear_notification", {**CLEAR_DELIVERY, "tag": tag}),
             )
         except Exception:  # noqa: BLE001 - best-effort reconciliation
             _LOGGER.warning(

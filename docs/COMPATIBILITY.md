@@ -95,7 +95,21 @@ The integration verifies the current Mobile App device and webhook before sendin
 
 Identifiable Wear OS devices can receive simple notifications, clear tags, speak or stop speech, request sensor updates and use supported BLE commands. The [watch handler](https://github.com/home-assistant/android/blob/2026.10.1/wear/src/main/kotlin/io/homeassistant/companion/android/notifications/MessagingManager.kt) handles fewer fields than the phone app. There is no universal device capability flag. The integration uses model and build metadata to reject unsupported command and question paths when it recognizes a watch.
 
-Interactive commands request high priority. Background sensor, BLE and connection commands keep normal delivery unless explicitly configured. Find Phone, speech, urgent alerts, managed repeats, transient questions, diagnostics and automatic clears request immediate delivery. While the relay drops numeric `ttl: 0`, the integration uses `ttl: 1`. [Firebase Admin uses milliseconds](https://firebase.google.com/docs/reference/admin/node/firebase-admin.messaging.androidconfig#androidconfigttl) and [FCM rounds down to seconds](https://firebase.google.com/docs/reference/fcm/rest/v1/projects.messages#AndroidConfig). This is a relay workaround. It requests delivery without offline queuing. Android, connectivity and server policy can still delay or discard a request.
+Interactive commands request high priority. Background sensor, BLE and connection commands keep normal delivery unless explicitly configured.
+
+| Operation | Requested cloud retention while offline |
+| --- | --- |
+| Ordinary notification | Provider default unless you set `expires_after` or `data.ttl` |
+| Urgent notification, including the backup blueprint | One hour by default. Override with `expires_after` or `data.ttl` |
+| Managed alert | One repeat interval per attempt, including the final response window |
+| Notification and question clears | Up to 24 hours |
+| Find Phone and its cleanup, speech, transient questions and phone tests | Immediate only |
+
+`expires_after` takes a Home Assistant duration in seconds, clock format or a duration mapping. Use **one** of this option and raw `data.ttl` (integer milliseconds, 0 to 2419200000). Offline delivery depends on the push provider. Local push does not provide an offline queue. [FCM does not guarantee delivery order](https://firebase.google.com/docs/cloud-messaging/customize-messages/collapsible-message-types). A clear or earlier send can arrive after a later push. Prefer distinct tags for unrelated messages and avoid rapid reuse of a cleared tag.
+
+If Home Assistant cannot read the session store, a one-off urgent notification still goes out. Its response reports `session_tracking: false` and the actual tag. It uses a separate tag to protect existing sessions and skips receipt tracking. The integration retries reading the original file and leaves it untouched until it can be read.
+
+While the relay drops numeric `ttl: 0`, the integration uses `ttl: 1`. [Firebase Admin uses milliseconds](https://firebase.google.com/docs/reference/admin/node/firebase-admin.messaging.androidconfig#androidconfigttl) and [FCM rounds down to seconds](https://firebase.google.com/docs/reference/fcm/rest/v1/projects.messages#AndroidConfig). This is a relay workaround. It requests delivery without offline queuing. Android, connectivity and server policy can still delay or discard a request.
 
 ## Friendly notifications
 

@@ -253,3 +253,28 @@ async def test_saved_command_text_is_interrupted_without_replay():
         assert [body["message"] for _, body in recorder.calls] == ["clear_notification"]
     finally:
         await restored.async_shutdown()
+
+
+@pytest.mark.parametrize("confirm", [False, True])
+async def test_unreadable_store_preserves_urgent_display_and_old_owner(confirm):
+    class BrokenStore(FakeStore):
+        async def async_load(self):
+            raise OSError("Temporary read failure")
+
+    store, recorder = BrokenStore({"keep": True}), Recorder()
+    manager = NotificationManager(FakeHass(), recorder.send, store)
+    body = {"message": "Leak", "data": {"tag": "door", "confirmation": confirm}}
+    try:
+        result = await manager.async_deliver_display(PHONE, body, urgent=True)
+        assert not result["session_tracking"]
+        assert result["tag"] != "door"
+        assert recorder.calls == [
+            (PHONE, {"message": "Leak", "data": {"tag": result["tag"]}})
+        ]
+        assert body["data"]["tag"] == "door"
+        with pytest.raises(HomeAssistantError, match="Cannot read"):
+            await manager.async_deliver_display(PHONE, body, urgent=False)
+        assert store.data == {"keep": True}
+        assert len(recorder.calls) == 1
+    finally:
+        await manager.async_shutdown()

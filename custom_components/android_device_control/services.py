@@ -82,6 +82,7 @@ from .intents import (
     web_search_payload,
 )
 from .notification_payloads import (
+    CLEAR_DELIVERY,
     action_id_string,
     image_notification_payload,
     live_update_payload,
@@ -189,6 +190,14 @@ def _duration(value: Any) -> timedelta:
         raise vol.Invalid("Duration is out of range") from err
     if duration <= timedelta(0):
         raise vol.Invalid("Duration must be positive")
+    return duration
+
+
+def _expires_after(value: Any) -> timedelta:
+    """Bound offline retention to Firebase's supported delivery window."""
+    duration = _duration(value)
+    if not timedelta(seconds=1) <= duration <= timedelta(days=28):
+        raise vol.Invalid("Offline delivery must be between 1 second and 28 days")
     return duration
 
 
@@ -428,17 +437,12 @@ def _log_partial_failures(operation: str, failures: list[dict[str, Any]]) -> Non
 
 
 async def _async_dispatch_with_response(
-    hass: HomeAssistant,
+    sender: Callable[[AndroidTarget, dict[str, Any]], Awaitable[dict[str, Any] | None]],
     targets: list[AndroidTarget],
     notify_payload: dict[str, Any],
     resolution_failures: list[dict[str, Any]] | None = None,
-    *,
-    notification: bool = False,
 ) -> dict[str, Any]:
     """Dispatch to every target and describe dispatch, never device execution."""
-    sender = partial(_async_send, hass)
-    if notification:
-        sender = get_notification_manager(hass, sender).async_send_notification
     results = await asyncio.gather(
         *(sender(target, notify_payload) for target in targets),
         return_exceptions=True,
@@ -452,8 +456,10 @@ async def _async_dispatch_with_response(
         }
         if isinstance(result, BaseException):
             item["error"] = str(result)
+        elif result:
+            item.update(result)
         response.append(item)
-    if not any(item["dispatched"] for item in response):
+    if response and not any(item["dispatched"] for item in response):
         raise HomeAssistantError(
             translation_domain=DOMAIN,
             translation_key="dispatch_failed",
@@ -479,40 +485,14 @@ async def _async_notification(hass: HomeAssistant, call: ServiceCall) -> dict[st
         if builder is not None
         else notification_payload(data, urgent=call.service == SERVICE_NOTIFY_URGENT)
     )
-    if data["confirm_delivery"]:
-        manager = get_notification_manager(hass, partial(_async_send, hass))
-        results = await asyncio.gather(
-            *(
-                manager.async_send_confirmed(target, notify_payload, data.get("tag"))
-                for target in targets
-            ),
-            return_exceptions=True,
-        )
-        devices = list(resolution_failures)
-        for target, result in zip(targets, results, strict=True):
-            item: dict[str, Any] = {
-                "device_id": target.device_id,
-                "device_name": target.device_name,
-                "dispatched": not isinstance(result, BaseException),
-            }
-            if isinstance(result, BaseException):
-                item["error"] = str(result)
-            else:
-                item["session_id"] = result.session_id
-            devices.append(item)
-        if not any(item["dispatched"] for item in devices):
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="dispatch_failed",
-                translation_placeholders={"devices": _failure_device_names(devices)},
-            )
-        return {"devices": devices}
+    manager = get_notification_manager(hass, partial(_async_send, hass))
     return await _async_dispatch_with_response(
-        hass,
+        partial(
+            manager.async_deliver_display, urgent=call.service == SERVICE_NOTIFY_URGENT
+        ),
         targets,
         notify_payload,
         resolution_failures,
-        notification=True,
     )
 
 
@@ -828,7 +808,7 @@ async def _async_handle_with_response(
     except vol.Invalid as err:
         raise ServiceValidationError(str(err)) from err
     return await _async_dispatch_with_response(
-        hass, targets, notify_payload, resolution_failures
+        partial(_async_send, hass), targets, notify_payload, resolution_failures
     )
 
 
@@ -973,6 +953,7 @@ def _register_notification_services(hass: HomeAssistant) -> None:
         vol.Optional("importance"): vol.In({"min", "low", "default", "high", "max"}),
     }
     common_fields = presentation_fields | {
+        vol.Optional("expires_after"): _expires_after,
         vol.Optional("title", default=""): cv.string,
         vol.Required("message"): _notification_message,
         vol.Optional("tag"): _non_empty,
@@ -985,6 +966,7 @@ def _register_notification_services(hass: HomeAssistant) -> None:
         supports_response=SupportsResponse.OPTIONAL,
     )
     urgent_fields = appearance | {
+        vol.Optional("expires_after"): _expires_after,
         vol.Optional("title", default=""): cv.string,
         vol.Required("message"): _notification_message,
         vol.Optional("tag"): _non_empty,
@@ -1506,7 +1488,9 @@ def async_register_services(
         hass,
         SERVICE_CLEAR_NOTIFICATION,
         _recipient_schema({vol.Required("tag"): _non_empty}),
-        lambda data: payload("clear_notification", {"tag": data["tag"]}),
+        lambda data: payload(
+            "clear_notification", {**CLEAR_DELIVERY, "tag": data["tag"]}
+        ),
     )
     _register(
         hass,
