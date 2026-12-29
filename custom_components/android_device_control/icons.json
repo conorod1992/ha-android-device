@@ -1,20 +1,20 @@
 {
   "services": {
-    "notify": {"service": "mdi:bell-outline", "sections": {"delivery_options": "mdi:tune"}},
-    "notify_urgent": {"service": "mdi:bell-alert-outline", "sections": {"delivery_options": "mdi:tune"}},
-    "prompt": {"service": "mdi:comment-question-outline", "sections": {"delivery_options": "mdi:tune"}},
-    "ask_yes_no": {"service": "mdi:help-circle-outline", "sections": {"delivery_options": "mdi:tune"}},
-    "ask_choice": {"service": "mdi:format-list-bulleted", "sections": {"advanced_choices": "mdi:tune", "delivery_options": "mdi:tune"}},
-    "ask_text": {"service": "mdi:form-textbox", "sections": {"delivery_options": "mdi:tune"}},
-    "notify_progress": {"service": "mdi:progress-clock", "sections": {"delivery_options": "mdi:tune"}},
-    "notify_image": {"service": "mdi:image-outline", "sections": {"delivery_options": "mdi:tune"}},
-    "notify_live_update": {"service": "mdi:update", "sections": {"delivery_options": "mdi:tune"}},
-    "notify_until_acknowledged": {"service": "mdi:bell-badge-outline", "sections": {"repeat_options": "mdi:tune"}},
-    "stop_notify_until_acknowledged": "mdi:bell-off-outline",
+    "notify": {"service": "mdi:bell-outline", "sections": {"delivery_options": "mdi:tune", "appearance": "mdi:palette-outline", "recipients": "mdi:account-group"}},
+    "notify_urgent": {"service": "mdi:bell-alert-outline", "sections": {"delivery_options": "mdi:tune", "appearance": "mdi:palette-outline", "recipients": "mdi:account-group"}},
+    "prompt": {"service": "mdi:comment-question-outline", "sections": {"delivery_options": "mdi:tune", "appearance": "mdi:palette-outline", "recipients": "mdi:account-group"}},
+    "ask_yes_no": {"service": "mdi:help-circle-outline", "sections": {"delivery_options": "mdi:tune", "appearance": "mdi:palette-outline", "recipients": "mdi:account-group"}},
+    "ask_choice": {"service": "mdi:format-list-bulleted", "sections": {"advanced_choices": "mdi:tune", "delivery_options": "mdi:tune", "appearance": "mdi:palette-outline", "recipients": "mdi:account-group"}},
+    "ask_text": {"service": "mdi:form-textbox", "sections": {"delivery_options": "mdi:tune", "appearance": "mdi:palette-outline", "recipients": "mdi:account-group"}},
+    "notify_progress": {"service": "mdi:progress-clock", "sections": {"delivery_options": "mdi:tune", "appearance": "mdi:palette-outline", "recipients": "mdi:account-group"}},
+    "notify_image": {"service": "mdi:image-outline", "sections": {"delivery_options": "mdi:tune", "appearance": "mdi:palette-outline", "recipients": "mdi:account-group"}},
+    "notify_live_update": {"service": "mdi:update", "sections": {"delivery_options": "mdi:tune", "appearance": "mdi:palette-outline", "recipients": "mdi:account-group"}},
+    "notify_until_acknowledged": {"service": "mdi:bell-badge-outline", "sections": {"repeat_options": "mdi:tune", "recipients": "mdi:account-group"}},
+    "stop_notify_until_acknowledged": {"service": "mdi:bell-off-outline", "sections": {"recipients": "mdi:account-group"}},
     "share_text": "mdi:share-variant-outline",
     "share_url": "mdi:link-variant-plus",
     "check_device": "mdi:cellphone-check",
-    "clear_notification": "mdi:notification-clear-all",
+    "clear_notification": {"service": "mdi:notification-clear-all", "sections": {"recipients": "mdi:account-group"}},
     "configure_ble_transmitter": "mdi:bluetooth-settings",
     "set_ble_advertise_mode": "mdi:bluetooth-settings",
     "set_ble_transmit_power": "mdi:signal",
@@ -24,14 +24,6 @@
     "set_ble_measured_power": "mdi:signal-distance-variant",
     "dismiss_alarm": "mdi:alarm-off",
     "dismiss_expired_timers": "mdi:timer-off-outline",
-    "kiosk_default": "mdi:home-import-outline",
-    "kiosk_hide_camera": "mdi:camera-off",
-    "kiosk_hide_screensaver": "mdi:monitor-off",
-    "kiosk_reload": "mdi:reload",
-    "kiosk_set_brightness": "mdi:brightness-6",
-    "kiosk_set_volume": "mdi:volume-high",
-    "kiosk_show_camera": "mdi:camera",
-    "kiosk_show_screensaver": "mdi:monitor-eye",
     "launch_activity": {"service": "mdi:application-cog-outline", "sections": {"advanced_intent": "mdi:tune"}},
     "launch_app": "mdi:application-export",
     "open_url": "mdi:open-in-new",
@@ -77,6 +69,39 @@
     "snooze_alarm": "mdi:alarm-snooze",
     "stop_tts": "mdi:text-to-speech-off",
     "turn_screen_on": "mdi:cellphone-screenshot",
-    "update_sensors": "mdi:sync"
+    "update_sensors": "mdi:sync",
+    "test_phone": {"service": "mdi:timer-check-outline", "sections": {"recipients": "mdi:account-group"}},
+    "ask_and_wait": {"service": "mdi:message-question-outline", "sections": {"delivery_options": "mdi:tune", "recipients": "mdi:account-group"}}
+  },
+  "triggers": {
+    "notification_action": {
+      "trigger": "mdi:message-reply"
+    },
+    "notification_received": {
+      "trigger": "mdi:message-check"
+    },
+    "notification_acknowledged": {
+      "trigger": "mdi:bell-check"
+    },
+    "notification_expired": {
+      "trigger": "mdi:bell-alert"
+    }
+  },
+  "entity": {
+    "button": {
+      "find_phone": {
+        "default": "mdi:cellphone-sound"
+      }
+    },
+    "number": {
+      "media_volume": {
+        "default": "mdi:volume-high"
+      }
+    },
+    "select": {
+      "ringer_mode": {
+        "default": "mdi:bell"
+      }
+    }
   }
 }

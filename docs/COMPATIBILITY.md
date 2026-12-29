@@ -1,7 +1,6 @@
 # Companion command compatibility matrix
 
-Inventory reviewed against the official Android command list, notification
-documentation, and Android public intent documentation on 2026-10-31.
+The original command inventory was reviewed on 2026-10-31. The v3 changes also account for [Companion 2026.10.1](https://github.com/home-assistant/android/tree/2026.10.1), [Companion 2026.12.3](https://github.com/home-assistant/android/tree/2026.12.3) and the [pinned Android cloud relay](https://github.com/home-assistant/mobile-apps-fcm-push/blob/9909bdf4a1b98cc2eee774582e7c498c63f4b713/functions/android.js). Dispatch, receipt, display and acknowledgement have separate meanings.
 
 ## Companion notification-command wrappers
 
@@ -14,7 +13,7 @@ documentation, and Android public intent documentation on 2026-10-31.
 | `command_bluetooth` | Implemented | `set_bluetooth`; Android 12 or older only |
 | `command_ble_transmitter` | Implemented | `set_ble_transmitter`, `configure_ble_transmitter`; includes every documented setting |
 | `command_beacon_monitor` | Implemented | `set_beacon_monitor` |
-| `command_broadcast_intent` | Implemented | `send_broadcast_intent` |
+| `command_broadcast_intent` | Implemented | `send_broadcast_intent` requires a package. URI and MIME type are for activities only. |
 | `command_dnd` | Implemented | `set_do_not_disturb` |
 | `command_flashlight` | Implemented | `set_flashlight` |
 | `command_high_accuracy_mode` | Implemented | `set_high_accuracy_mode`, `set_high_accuracy_interval` |
@@ -23,16 +22,16 @@ documentation, and Android public intent documentation on 2026-10-31.
 | `command_ringer_mode` | Implemented | `set_ringer_mode` |
 | `command_screen_brightness_level` | Implemented | `set_screen_brightness`; friendly 0–100% converted to raw 0–255, with legacy raw YAML retained |
 | `command_screen_off_timeout` | Implemented | `set_screen_timeout` |
-| `command_screen_on` | Implemented | `turn_screen_on` |
+| `command_screen_on` | Implemented | `turn_screen_on` sends no preference change unless `keep_screen_on` is set. |
 | `command_stop_tts` | Implemented | `stop_tts` |
 | `command_persistent_connection` | Implemented | `set_persistent_connection`; all four modes |
 | `command_update_sensors` | Implemented | `update_sensors` |
-| `command_volume_level` | Implemented | `set_volume`; all current streams including Android 17+ assistant |
+| `command_volume_level` | Implemented | `set_volume` accepts raw levels and sensor-based percentages, including the Android 17+ assistant stream |
 | `command_wake_word_detection` | Implemented | `set_wake_word_detection` |
 | `command_webview` | Implemented | `open_webview`; paths and `entityId:` forms |
 | `remove_channel` | Implemented | `remove_notification_channel` |
 | `request_location_update` | Implemented | `request_location_update` |
-| `kiosk_*` | Not applicable | iOS-only. Earlier Android wrappers are deprecated and raise a clear error without dispatch; raw messages reject these commands. |
+| `kiosk_*` | Not applicable | iOS-only. The deprecated wrappers were removed. Raw commands still reject these messages. |
 | `clear_badge` | Not applicable | Documented for Apple platforms, not Android |
 | `update_complications` | Not applicable | Apple Watch only |
 | `update_widgets` | Not applicable | Listed in the cross-platform table but not the Android command table |
@@ -90,63 +89,35 @@ Android's arbitrary running-timer dismissal is deliberately not wrapped. The sta
 Mobile App registration nor a documented Companion sensor exposes those URIs. The
 implemented `dismiss_expired_timers` action uses the standard no-URI behavior instead.
 
+## Device selection and delivery
+
+The integration verifies the current Mobile App device and webhook before sending. If a duplicate registration name displaces a named notify service, the Mobile App sender can address the webhook directly. Unverified routes fail closed. Person and area expansion uses current HA person states and registry links. See [recipient rules](../README.md#choose-recipients).
+
+Identifiable Wear OS devices can receive simple notifications, clear tags, speak or stop speech, request sensor updates and use supported BLE commands. The [watch handler](https://github.com/home-assistant/android/blob/2026.10.1/wear/src/main/kotlin/io/homeassistant/companion/android/notifications/MessagingManager.kt) handles fewer fields than the phone app. There is no universal device capability flag. The integration uses model and build metadata to reject unsupported command and question paths when it recognizes a watch.
+
+Interactive commands request high priority. Background sensor, BLE and connection commands keep normal delivery unless explicitly configured. Find Phone, speech, urgent alerts, managed repeats, transient questions, diagnostics and automatic clears request immediate delivery. While the relay drops numeric `ttl: 0`, the integration uses `ttl: 1`. [Firebase Admin uses milliseconds](https://firebase.google.com/docs/reference/admin/node/firebase-admin.messaging.androidconfig#androidconfigttl) and [FCM rounds down to seconds](https://firebase.google.com/docs/reference/fcm/rest/v1/projects.messages#AndroidConfig). This is a relay workaround. It requests delivery without offline queuing. Android, connectivity and server policy can still delay or discard a request.
+
 ## Friendly notifications
 
-The curated `notify` action exposes only documented Android notification fields:
-title, message, tag, channel, importance, sticky, and timeout. `notify_urgent` adds
-documented immediate delivery (`ttl: 0`, `priority: high`) and defaults to an Urgent
-channel. Importance is a channel request: existing channel configuration and Android,
-OEM, Do Not Disturb, and user settings remain authoritative. Neither action forces
-audio volume or claims device-side display.
+- `notify` supports presentation, click action, grouping, countdown and JSON-compatible extra fields. Typed options win. Managed keys cannot be supplied in `data`. Cloud delivery has a fixed allowlist. The low and minimum importance options require a separate channel because Android may retain changes to General. Existing channel settings, Do Not Disturb and user preferences still apply.
+- `notify_urgent` defaults to the Urgent channel. Repeated alerts deliberately omit `alert_once`. `notify_progress` and `notify_live_update` default it to true, so Companion requests a single audible alert on same-tag updates. Android decides the actual sound. `notify_live_update` needs a title, an Android 16+ phone and a stable 1–64 character `[A-Za-z0-9_-]` tag. Promotion is a system decision.
+- `notify_image` sends the attachment reference. Home Assistant does not fetch it. `show_in_android_auto` maps to `car_ui`. `require_unlock` maps to `authenticationRequired` for supported action buttons on Android 12+.
+- `confirm_delivery` uses a unique per-send, per-device correlation ID. The [Companion receipt handler](https://github.com/home-assistant/android/blob/2026.10.1/app/src/main/kotlin/io/homeassistant/companion/android/notifications/MessagingManager.kt#L332-L339) echoes notification data. The relay strips arbitrary keys, so a namespaced `titleLocKey` carries the ID alongside the original local field. This compatibility workaround relies on a currently unused localization key. Conflicting IDs, wrong webhook IDs, duplicate receipts and tag-only receipts are ignored.
+- `test_phone` measures the round trip from HA dispatch to a matching Companion event. A timeout can also mean the receipt path failed. Mobile App sometimes logs transport failures without raising an exception.
 
-`prompt`, `ask_yes_no`, `ask_choice`, and `ask_text` share one listener and session lookup. Each
-button receives a collision-resistant token; a matching Companion action event is
-translated to `android_device_control_notification_action` with the target device,
-prompt session, logical action ID, and optional tag. Android's documented three-action
-limit is enforced, along with unique safe IDs and non-empty bounded labels. Tokens from
-different devices or prompts cannot cross-trigger, and stale/malformed events are
-ignored. Minimal token-to-action mappings are stored for 24 hours so buttons already
-on a phone remain usable across a Home Assistant restart; notification content is not
-stored.
+## Questions and managed alerts
 
-`ask_text` uses Companion's `behavior: textInput` action and translates `reply_text`
-to additive `response_text` on the existing integration event. Actionable services can
-set `authenticationRequired`; Android 12+ enforces the unlock UI, but this is not
-described as a stronger security guarantee. Friendly choice fields normalize to the
-same validated action list as legacy `choices` YAML.
+Button tokens map a logical ID to a specific session and device. HA retains up to 100 ordinary prompt mappings and 100 outstanding receipt mappings for up to 24 hours. Every sent question has its own token. An explicit tag controls replacement. A text question without a tag gets a private tag for closing the reply. The integration delays the clear briefly to allow [Companion’s inline reply history](https://github.com/home-assistant/android/blob/2026.10.1/app/src/main/kotlin/io/homeassistant/companion/android/notifications/NotificationActionReceiver.kt#L60-L90) to be posted. `allow_multiple_replies` accepts repeated submissions, including duplicate text.
 
-Progress (`progress`, `progress_max`, `progress_indeterminate`), image attachments
-(`image`), Android Auto (`car_ui`), and receipt confirmation (`confirmation`) use the
-documented Companion fields. Receipt events are translated to
-`android_device_control_notification_received`; they mean receipt by Companion only.
-Each target gets a unique opaque correlation value. A bounded 24-hour mapping stores
-only that value, the canonical HA device target, and optional tag, so multi-device and
-post-restart receipts never depend on the raw Mobile App event device identifier.
+`first_response_wins` assigns a shared group ID. The first valid response claims the group before any network cleanup begins. Later replies cannot win the same group. `ask_and_wait` always uses this policy, registers the waiter before sending and limits the wait to one hour. The script can return while slower sends and best-effort cleanup finish. The pending script is transient.
 
-`notify_live_update` isolates the version-sensitive `live_update: true` contract and
-requires a stable 1–64 character `[A-Za-z0-9_-]` tag and Android title. Android
-rendering requires Android 16+ and a compatible current Companion version; integration
-setup and dispatch remain available on older devices and do not claim rendering
-success.
+`notify_until_acknowledged` uses an independent lock per device and tag. A new send must succeed before retiring the prior owner. Each session has a finite schedule. On expiry the final alert remains visible by default. An acknowledgement, an explicit stop or a new message with the same tag retires the previous button. Up to 100 active and late-action records are persisted, with active sessions taking priority. The action token lifetime is 24 hours from the initial send.
 
-`notify_until_acknowledged` uses the same listener and unique-token architecture. It
-dispatches immediately and defaults to five total attempts at five-minute intervals.
-Sessions are keyed by device and tag. A same-key replacement is dispatched before the
-old repeating task is retired, so a failed replacement leaves the old session working.
-Replacement, repeats, acknowledgement, explicit stop, and expiry cleanup share a lock
-for each device/tag, so old cleanup cannot clear a replacement. Different targets
-remain independent.
-A matching
-acknowledgement stops repeats, requests `clear_notification`, and emits
-`android_device_control_notification_acknowledged`. The explicit stop action also
-performs best-effort tagged clearing after restart. On startup, minimal persisted
-metadata is used to clear notifications whose repeating tasks cannot safely resume;
-late acknowledgement actions remain recognizable for up to 24 hours. Tasks, storage,
-and listeners are bounded, and every repeat loop is finite.
+Restart resumption is opt-in. The [migration guide](UPGRADING.md) explains storage and expiry. Resumption keeps the original deadline, skips missed slots and never replays a backlog. HA can escalate using a final channel change, speech or the [backup person blueprint](../blueprints/automation/escalate_android_alert.yaml). The alert expiry event includes identifiers, reason and attempt count without the original message.
 
 ## Find Phone notification behavior
 
-Each ringtone attempt sends a notification with `ttl: 0`, `priority: high`,
+Each ringtone attempt sends a notification with `ttl: 1`, `priority: high`,
 `channel: alarm_stream`, and the namespaced integration tag. Companion categorises it as an alarm and
 uses the configured alarm-channel sound on the alarm audio stream at its current volume.
 It does not force maximum volume. TTS mode uses `alarm_stream_max`; Companion saves the
@@ -163,13 +134,9 @@ to their configured alarm-channel sound, which can be long or ramp gradually.
 Stop sends `command_stop_tts` only for a known TTS-mode session and always clears the
 integration notification. A ringtone session therefore cannot interrupt unrelated TTS.
 Clearing a notification cannot guarantee Android immediately terminates channel audio
-already playing. Companion does not expose the flashlight's prior state, so Find Phone
-does not turn it off automatically; the explicit post-restart cleanup option remains
-available when the caller knowingly wants that state change.
-The Stop button normally finds an active session from its unique action token, without
-requiring Companion to return arbitrary custom event fields. Unmatched tokens never
-stop another active session. Returned device and session metadata allows conservative
-cleanup after a restart only when that device has no newer active session.
+already playing. The `turn_off_flashlight` start option applies on normal session cleanup only if the integration dispatched the on command. It cannot infer prior torch state. The explicit stop action can request off even without an active session.
+
+An active session is identified by its Stop token. For post-restart cleanup the integration validates the expected tag and returned routing metadata. Cloud push drops the custom keys, so the server webhook can identify the phone. A newer active session blocks stale cleanup. Restart cleanup never guesses which speech or flashlight state belongs to a previous session.
 
 Start, stop, replacement, and repeat dispatch are serialized per device. Stop waits
 for an in-flight initial or repeat dispatch before clearing. Repeating tasks use the
@@ -181,8 +148,7 @@ remove listeners without broadcasting cleanup to every device. Companion sensors
 not required; interactive state is not treated as a stop signal because waking the
 screen would make it true.
 
-The friendly `speak` action is the other deliberately supported notification wrapper.
-It uses Companion's documented `message: TTS` contract and exposes only default music
+`speak` uses Companion's documented `message: TTS` contract and exposes only default music
 playback, `alarm_stream`, and `alarm_stream_max`. Dispatch cannot prove playback; the
 device TTS engine, locale, audio state, Android restrictions, and Companion settings
 remain authoritative. `find_phone` reuses the same TTS payload builder without changing

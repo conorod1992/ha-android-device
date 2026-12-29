@@ -1,0 +1,191 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>Find Phone dashboard regression checks</title>
+<output>Running</output>
+<script src="../custom_components/android_device_control/find-phone-card.js"></script>
+<script>
+  // Chrome's built-in DOM plus small stubs for HA's frontend connection.
+  async function run() {
+    const assert = (ok, message) => {
+      if (!ok) throw Error(message);
+    };
+    const type = "android-device-control-find-phone";
+    assert(!customElements.get(type), "Wait for the HA frontend registry");
+    customElements.define("home-assistant", class extends HTMLElement {});
+    await Promise.resolve();
+    const Card = customElements.get(type);
+    assert(Card, "Register after HA starts");
+    assert(
+      window.customCards.some((entry) => entry.type === type),
+      "Card picker entry",
+    );
+    const calls = [],
+      subscribers = new Map();
+    const ids = ["phone", "tablet", "ios", "watch"];
+    const hass = {
+      devices: Object.fromEntries(
+        ids.map((id) => [
+          id,
+          { id, name: id, identifiers: [["mobile_app", id]] },
+        ]),
+      ),
+      entities: {
+        power: {
+          entity_id: "sensor.level",
+          platform: "mobile_app",
+          device_id: "phone",
+        },
+      },
+      states: {
+        "sensor.level": {
+          state: "73",
+          attributes: { device_class: "battery", unit_of_measurement: "%" },
+          last_updated: "2026-04-04T00:00:00Z",
+        },
+      },
+      callWS: async ({ service_data: { device_id: id } }) => ({
+        response: {
+          metadata: {
+            os_name: id === "ios" ? "iOS" : "Android",
+            wear_os: id === "watch",
+          },
+        },
+      }),
+      connection: {
+        async subscribeMessage(send, { device_id: id }) {
+          subscribers.set(id, send);
+          send(false);
+          return () => subscribers.delete(id);
+        },
+      },
+      async callService(domain, action, data) {
+        calls.push({ domain, action, data });
+      },
+    };
+    const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const editor = Card.getConfigElement();
+    document.body.append(editor);
+    let config = Card.getStubConfig();
+    editor.setConfig(config);
+    editor.hass = hass;
+    editor.addEventListener("config-changed", (e) => {
+      config = e.detail.config;
+      editor.setConfig(config);
+    });
+    await tick();
+    const panel = editor.shadowRoot;
+    const phones = () => panel.querySelectorAll("input[name=phone]");
+    assert(phones().length === 2, "Filter iOS and Wear OS");
+    phones()[0].click();
+    phones()[1].click();
+    assert(config.devices.join(",") === "phone,tablet", "Multi-device editor");
+    const edit = (selector, value) => {
+      const field = panel.querySelector(selector);
+      field.value = value;
+      field.dispatchEvent(new Event("input"));
+    };
+    edit("[name=title]", "Household");
+    edit(".phones input[type=text]", "<b>Pixel</b>");
+    panel.querySelector("[name=flashlight]").click();
+    panel.querySelector("[name=speech]").click();
+    edit("[name=message]", "Here I am");
+    const card = document.createElement(type);
+    card.hass = hass;
+    card.setConfig(config);
+    document.body.append(card);
+    await tick();
+    const ui = card.shadowRoot;
+    const [start, stop] = ui.querySelectorAll("button");
+    const rows = () => ui.querySelectorAll(".row");
+    assert(
+      ui.querySelector("h2").textContent === "Household",
+      "Custom card name",
+    );
+    assert(
+      !ui.querySelector("b") && rows()[0].textContent.includes("<b>Pixel</b>"),
+      "Render nickname as text",
+    );
+    assert(
+      rows()[0].textContent.includes("73%") &&
+        !rows()[1].querySelector("small").textContent,
+      "Optional device-specific battery",
+    );
+    assert(
+      rows()[0].querySelector("ha-relative-time").datetime ===
+        hass.states["sensor.level"].last_updated,
+      "Update timestamp",
+    );
+    rows()[1].click();
+    start.click();
+    await tick();
+    const [first] = calls;
+    assert(
+      first.domain === "android_device_control" &&
+        first.action === "find_phone" &&
+        first.data.device_id === "tablet",
+      "Only chosen device",
+    );
+    assert(
+      first.data.flashlight &&
+        first.data.turn_off_flashlight &&
+        first.data.sound_mode === "tts" &&
+        first.data.message === "Here I am",
+      "Per-card speech and torch",
+    );
+    subscribers.get("tablet")(true);
+    assert(
+      start.disabled && rows()[1].textContent.includes("Ringing"),
+      "Active indicator",
+    );
+    stop.click();
+    await tick();
+    assert(
+      calls[1].action === "stop_find_phone" &&
+        Object.keys(calls[1].data).join() === "device_id" &&
+        calls[1].data.device_id === "tablet",
+      "Stop only the selected phone",
+    );
+    subscribers.get("tablet")(false);
+    assert(
+      !start.disabled && !rows()[1].textContent.includes("Ringing"),
+      "Clear on server stop",
+    );
+    card.setConfig({ devices: ["phone"], show_details: false });
+    assert(
+      !ui.querySelector("small").textContent && !subscribers.has("tablet"),
+      "Remove optional details and obsolete listener",
+    );
+    start.click();
+    await tick();
+    assert(
+      JSON.stringify(calls[2].data) === '{"device_id":"phone"}',
+      "No implicit speech or flashlight",
+    );
+    hass.callService = async () => {
+      throw new Error("Offline");
+    };
+    start.click();
+    await tick();
+    assert(
+      !start.disabled &&
+        ui.querySelector("[role=status]").textContent.includes("Offline"),
+      "Surface dispatch errors without getting stuck",
+    );
+    const lateStatus = subscribers.get("phone");
+    card.setConfig({ devices: ["missing"] });
+    lateStatus(true);
+    assert(
+      !ui.querySelector(".active").textContent.includes("Ringing"),
+      "Stale listener",
+    );
+    assert(start.disabled && stop.disabled, "Missing device");
+    card.remove();
+    await tick();
+    assert(!subscribers.size, "Release subscriptions on removal");
+  }
+  run()
+    .then(() => (document.querySelector("output").textContent = "PASS"))
+    .catch(
+      (error) => (document.querySelector("output").textContent = String(error)),
+    );
+</script>

@@ -23,11 +23,17 @@ set_volume:
           translation_key: volume_stream
           options: [alarm, call, dtmf, media, notification, ring, system, assistant]
     level:
-      required: true
       selector:
         number:
           min: 0
           mode: box
+    percentage:
+      selector:
+        number:
+          min: 0
+          max: 100
+          step: 1
+          unit_of_measurement: "%"
 
 set_do_not_disturb:
   fields:
@@ -74,7 +80,6 @@ turn_screen_on:
   fields:
     device_id: *device_field
     keep_screen_on:
-      default: false
       selector:
         boolean:
 
@@ -383,7 +388,7 @@ launch_app:
         text:
 
 launch_activity:
-  fields: &intent_fields
+  fields:
     device_id: *device_field
     intent_action:
       required: true
@@ -449,11 +454,36 @@ set_persistent_connection:
           options: [always, home_wifi, screen_on, never]
 
 send_broadcast_intent:
-  fields: *intent_fields
+  fields:
+    device_id: *device_field
+    intent_action:
+      required: true
+      selector: {text: {}}
+    package_name:
+      required: true
+      selector: {text: {}}
+    advanced_intent:
+      collapsed: true
+      fields:
+        class_name: {selector: {text: {}}}
+        extras: {selector: {text: {}}}
+        structured_extras: {selector: {object: {}}}
 
 clear_notification:
   fields:
-    device_id: *device_field
+    device_id: &recipient_device
+      selector:
+        device: {integration: mobile_app, multiple: true}
+    recipients: &recipient_options
+      collapsed: true
+      fields:
+        person_entity_id:
+          selector:
+            entity: {domain: person, multiple: true}
+        area_id:
+          selector:
+            area: {multiple: true}
+        home_only: {default: false, selector: {boolean: {}}}
     tag:
       required: true
       selector:
@@ -466,53 +496,6 @@ remove_notification_channel:
       required: true
       selector:
         text:
-
-kiosk_show_screensaver:
-  fields:
-    device_id: *device_field
-
-kiosk_hide_screensaver:
-  fields:
-    device_id: *device_field
-
-kiosk_show_camera:
-  fields:
-    device_id: *device_field
-    entity_id:
-      required: true
-      selector:
-        entity:
-          domain: camera
-
-kiosk_hide_camera:
-  fields:
-    device_id: *device_field
-
-kiosk_set_brightness:
-  fields:
-    device_id: *device_field
-    level: &kiosk_level
-      required: true
-      selector:
-        number:
-          min: 0
-          max: 100
-          step: 1
-          unit_of_measurement: "%"
-          mode: slider
-
-kiosk_set_volume:
-  fields:
-    device_id: *device_field
-    volume: *kiosk_level
-
-kiosk_reload:
-  fields:
-    device_id: *device_field
-
-kiosk_default:
-  fields:
-    device_id: *device_field
 
 send_command:
   fields:
@@ -531,7 +514,8 @@ send_command:
 
 notify:
   fields:
-    device_id: *device_field
+    device_id: *recipient_device
+    recipients: *recipient_options
     title:
       selector:
         text:
@@ -572,10 +556,25 @@ notify:
           default: false
           selector:
             boolean:
+    appearance: &notification_appearance
+      collapsed: true
+      fields:
+        click_action: {example: "/lovelace/0", selector: {text: {}}}
+        group: {selector: {text: {}}}
+        color: {example: "#42A5F5", selector: {text: {}}}
+        icon: {selector: {icon: {}}}
+        persistent: {selector: {boolean: {}}}
+        alert_once: {selector: {boolean: {}}}
+        countdown: {selector: {duration: {}}}
+        when: {selector: {number: {mode: box}}}
+        when_relative: {selector: {boolean: {}}}
+        chronometer: {selector: {boolean: {}}}
+        data: {selector: {object: {}}}
 
 notify_urgent:
   fields:
-    device_id: *device_field
+    device_id: *recipient_device
+    recipients: *recipient_options
     title:
       selector:
         text:
@@ -612,10 +611,12 @@ notify_urgent:
               mode: box
         show_in_android_auto: *android_auto_field
         confirm_delivery: *confirm_delivery_field
+    appearance: *notification_appearance
 
 prompt: &prompt_action
   fields:
-    device_id: *device_field
+    device_id: *recipient_device
+    recipients: *recipient_options
     title:
       required: true
       selector:
@@ -628,6 +629,7 @@ prompt: &prompt_action
     tag:
       selector:
         text:
+    first_response_wins: &first_response_field {default: false, selector: {boolean: {}}}
     require_unlock: &require_unlock_field
       default: false
       selector:
@@ -635,19 +637,25 @@ prompt: &prompt_action
     actions:
       required: true
       example:
-        - {id: yes, title: "Yes"}
-        - {id: no, title: "No"}
+        - {id: "yes", title: "Yes"}
+        - {id: "no", title: "No"}
       selector:
         object:
     delivery_options:
       collapsed: true
       fields:
+        channel: {selector: {text: {}}}
+        importance: {selector: {select: {options: [min, low, default, high, max]}}}
+        sticky: {selector: {boolean: {}}}
+        timeout: {selector: {number: {min: 1, max: 86400, mode: box, unit_of_measurement: s}}}
         show_in_android_auto: *android_auto_field
         confirm_delivery: *confirm_delivery_field
+    appearance: *notification_appearance
 
 ask_yes_no:
   fields:
-    device_id: *device_field
+    device_id: *recipient_device
+    recipients: *recipient_options
     title:
       required: true
       selector:
@@ -660,6 +668,7 @@ ask_yes_no:
     tag:
       selector:
         text:
+    first_response_wins: *first_response_field
     require_unlock: *require_unlock_field
     yes_label:
       default: "Yes"
@@ -672,12 +681,18 @@ ask_yes_no:
     delivery_options:
       collapsed: true
       fields:
+        channel: {selector: {text: {}}}
+        importance: {selector: {select: {options: [min, low, default, high, max]}}}
+        sticky: {selector: {boolean: {}}}
+        timeout: {selector: {number: {min: 1, max: 86400, mode: box, unit_of_measurement: s}}}
         show_in_android_auto: *android_auto_field
         confirm_delivery: *confirm_delivery_field
+    appearance: *notification_appearance
 
 ask_choice:
   fields:
-    device_id: *device_field
+    device_id: *recipient_device
+    recipients: *recipient_options
     title:
       required: true
       selector:
@@ -690,6 +705,7 @@ ask_choice:
     tag:
       selector:
         text:
+    first_response_wins: *first_response_field
     require_unlock: *require_unlock_field
     choice_1_label: &choice_label
       selector: {text: {}}
@@ -711,26 +727,40 @@ ask_choice:
     delivery_options:
       collapsed: true
       fields:
+        channel: {selector: {text: {}}}
+        importance: {selector: {select: {options: [min, low, default, high, max]}}}
+        sticky: {selector: {boolean: {}}}
+        timeout: {selector: {number: {min: 1, max: 86400, mode: box, unit_of_measurement: s}}}
         show_in_android_auto: *android_auto_field
         confirm_delivery: *confirm_delivery_field
+    appearance: *notification_appearance
 
 ask_text:
   fields:
-    device_id: *device_field
+    device_id: *recipient_device
+    recipients: *recipient_options
     title: {required: true, selector: {text: {}}}
     message: {required: true, selector: {text: {multiline: true}}}
     reply_label: {default: Reply, selector: {text: {}}}
     tag: {selector: {text: {}}}
+    first_response_wins: *first_response_field
+    allow_multiple_replies: {default: false, selector: {boolean: {}}}
     require_unlock: *require_unlock_field
     delivery_options:
       collapsed: true
       fields:
+        channel: {selector: {text: {}}}
+        importance: {selector: {select: {options: [min, low, default, high, max]}}}
+        sticky: {selector: {boolean: {}}}
+        timeout: {selector: {number: {min: 1, max: 86400, mode: box, unit_of_measurement: s}}}
         show_in_android_auto: *android_auto_field
         confirm_delivery: *confirm_delivery_field
+    appearance: *notification_appearance
 
 notify_progress:
   fields: &progress_fields
-    device_id: *device_field
+    device_id: *recipient_device
+    recipients: *recipient_options
     title: {selector: {text: {}}}
     message: {required: true, selector: {text: {multiline: true}}}
     tag: {required: true, selector: {text: {}}}
@@ -746,12 +776,28 @@ notify_progress:
         channel: {selector: {text: {}}}
         importance: {selector: {select: {options: [min, low, default, high, max]}}}
         sticky: {default: false, selector: {boolean: {}}}
+        timeout: {selector: {number: {min: 1, max: 86400, mode: box, unit_of_measurement: s}}}
         show_in_android_auto: *android_auto_field
         confirm_delivery: *confirm_delivery_field
+    appearance: &update_appearance
+      collapsed: true
+      fields:
+        click_action: {example: "/lovelace/0", selector: {text: {}}}
+        group: {selector: {text: {}}}
+        color: {example: "#42A5F5", selector: {text: {}}}
+        icon: {selector: {icon: {}}}
+        persistent: {selector: {boolean: {}}}
+        alert_once: {default: true, selector: {boolean: {}}}
+        countdown: {selector: {duration: {}}}
+        when: {selector: {number: {mode: box}}}
+        when_relative: {selector: {boolean: {}}}
+        chronometer: {selector: {boolean: {}}}
+        data: {selector: {object: {}}}
 
 notify_image:
   fields:
-    device_id: *device_field
+    device_id: *recipient_device
+    recipients: *recipient_options
     title: {selector: {text: {}}}
     message: {required: true, selector: {text: {multiline: true}}}
     image: {required: true, selector: {text: {}}}
@@ -762,31 +808,36 @@ notify_image:
         channel: {selector: {text: {}}}
         importance: {selector: {select: {options: [min, low, default, high, max]}}}
         sticky: {default: false, selector: {boolean: {}}}
+        timeout: {selector: {number: {min: 1, max: 86400, mode: box, unit_of_measurement: s}}}
         show_in_android_auto: *android_auto_field
         confirm_delivery: *confirm_delivery_field
+    appearance: *notification_appearance
 
 notify_live_update:
   fields:
-    device_id: *device_field
+    device_id: *recipient_device
+    recipients: *recipient_options
     title: {required: true, selector: {text: {}}}
     message: {required: true, selector: {text: {multiline: true}}}
     tag: {required: true, selector: {text: {}}}
     current: {selector: {number: {min: 0, mode: box}}}
     maximum: {selector: {number: {min: 1, mode: box}}}
     critical_text: {selector: {text: {}}}
-    icon: {example: mdi:washing-machine, selector: {icon: {}}}
     delivery_options:
       collapsed: true
       fields:
         channel: {selector: {text: {}}}
         importance: {selector: {select: {options: [min, low, default, high, max]}}}
         sticky: {default: false, selector: {boolean: {}}}
+        timeout: {selector: {number: {min: 1, max: 86400, mode: box, unit_of_measurement: s}}}
         show_in_android_auto: *android_auto_field
         confirm_delivery: *confirm_delivery_field
+    appearance: *update_appearance
 
 notify_until_acknowledged:
   fields:
-    device_id: *device_field
+    device_id: *recipient_device
+    recipients: *recipient_options
     title:
       required: true
       selector:
@@ -800,6 +851,7 @@ notify_until_acknowledged:
       default: android_device_control_acknowledgement
       selector:
         text:
+    first_response_wins: *first_response_field
     acknowledgement_label:
       default: Acknowledge
       selector:
@@ -807,6 +859,10 @@ notify_until_acknowledged:
     repeat_options:
       collapsed: true
       fields:
+        clear_on_expiry: {default: false, selector: {boolean: {}}}
+        resume_after_restart: {default: false, selector: {boolean: {}}}
+        escalation_channel: {selector: {text: {}}}
+        escalation_speech: {default: false, selector: {boolean: {}}}
         channel:
           default: Important
           selector:
@@ -826,7 +882,8 @@ notify_until_acknowledged:
 
 stop_notify_until_acknowledged:
   fields:
-    device_id: *device_field
+    device_id: *recipient_device
+    recipients: *recipient_options
     tag:
       default: android_device_control_acknowledgement
       selector:
@@ -1147,6 +1204,9 @@ find_phone:
           default: true
           selector:
             boolean:
+        turn_off_flashlight:
+          default: false
+          selector: {boolean: {}}
         stop_when_unlocked:
           default: true
           selector:
@@ -1183,3 +1243,44 @@ check_device:
       selector:
         device:
           integration: mobile_app
+
+test_phone:
+  fields:
+    device_id: *recipient_device
+    recipients: *recipient_options
+    timeout:
+      default: {seconds: 20}
+      selector: {duration: {enable_day: false}}
+
+ask_and_wait:
+  fields:
+    device_id: *recipient_device
+    recipients: *recipient_options
+    title: {required: true, selector: {text: {}}}
+    message: {required: true, selector: {text: {multiline: true}}}
+    answer_type:
+      default: yes_no
+      selector:
+        select:
+          options:
+            - {value: yes_no, label: Yes or no}
+            - {value: choice, label: Choices}
+            - {value: text, label: Text reply}
+    choices:
+      example:
+        - {id: home, title: Home}
+        - {id: work, title: Work}
+      selector: {object: {}}
+    timeout:
+      default: {minutes: 1}
+      selector: {duration: {enable_day: false}}
+    require_unlock: *require_unlock_field
+    delivery_options:
+      collapsed: true
+      fields:
+        tag: {selector: {text: {}}}
+        yes_label: {default: "Yes", selector: {text: {}}}
+        no_label: {default: "No", selector: {text: {}}}
+        reply_label: {default: Reply, selector: {text: {}}}
+        show_in_android_auto: *android_auto_field
+        confirm_delivery: *confirm_delivery_field

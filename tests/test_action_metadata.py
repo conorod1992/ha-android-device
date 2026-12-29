@@ -72,3 +72,17 @@ async def test_ui_sections_preserve_flat_registered_fields():
     finally:
         await module.async_unregister_services(hass)
     assert DOMAIN not in hass.data
+
+
+def test_action_examples_and_required_fields():
+    forms = load_yaml(ROOT / "services.yaml")
+    actions = forms["prompt"]["fields"]["actions"]["example"]
+    assert [a["id"] for a in actions] == ["yes", "no"]
+    assert forms["send_broadcast_intent"]["fields"]["package_name"]["required"]
+    assert "uri" not in forms["send_broadcast_intent"]["fields"]
+    assert "default" not in forms["turn_screen_on"]["fields"]["keep_screen_on"]
+    english = json.loads((ROOT / "strings.json").read_text(encoding="utf-8"))
+    assert (
+        "-1"
+        in english["services"]["notify_progress"]["fields"]["current"]["description"]
+    )

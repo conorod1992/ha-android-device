@@ -5,7 +5,7 @@ from pathlib import Path
 
 from homeassistant.util.yaml import load_yaml
 
-from custom_components.android_device_control.notifications import (
+from custom_components.android_device_control.notification_payloads import (
     live_update_payload,
     progress_notification_payload,
 )
@@ -22,7 +22,7 @@ def test_progress_minus_one_removes_progress_bar() -> None:
         }
     )
 
-    assert result["data"] == {"tag": "copy", "progress": -1}
+    assert result["data"] == {"tag": "copy", "progress": -1, "alert_once": True}
 
 
 def test_live_update_presentation_fields_are_forwarded() -> None:

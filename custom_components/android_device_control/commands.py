@@ -14,6 +14,17 @@ from .intents import merge_extras
 
 COMMON_APPS = _COMMON_APPS
 
+# The official relay skips numeric zero. Admin uses milliseconds and FCM
+# floors to whole seconds, so 1 ms means deliver immediately or discard.
+IMMEDIATE_DELIVERY = {"priority": "high", "ttl": 1}
+BACKGROUND_COMMANDS = {
+    "command_update_sensors",
+    "command_high_accuracy_mode",
+    "command_beacon_monitor",
+    "command_ble_transmitter",
+    "command_persistent_connection",
+}
+
 TOGGLE_COMMANDS = {False: "turn_off", True: "turn_on"}
 RINGER_MODES = {"normal", "vibrate", "silent"}
 DND_MODES = {"off", "priority_only", "alarms_only", "total_silence"}
@@ -76,6 +87,33 @@ RAW_EXACT_MESSAGES = {
     "remove_channel",
 }
 
+# Companion dispatches by the exact message, even when the caller supplied a
+# title or notification buttons. Keep this in sync with MessagingManager.
+RESERVED_NOTIFICATION_MESSAGES = frozenset(
+    {
+        *RAW_EXACT_MESSAGES,
+        *BACKGROUND_COMMANDS,
+        "TTS",
+        "command_activity",
+        "command_app_lock",
+        "command_auto_screen_brightness",
+        "command_bluetooth",
+        "command_broadcast_intent",
+        "command_dnd",
+        "command_flashlight",
+        "command_launch_app",
+        "command_media",
+        "command_ringer_mode",
+        "command_screen_brightness_level",
+        "command_screen_off_timeout",
+        "command_screen_on",
+        "command_stop_tts",
+        "command_volume_level",
+        "command_wake_word_detection",
+        "command_webview",
+    }
+)
+
 ALARM_ACTION_SET = "android.intent.action.SET_ALARM"
 ALARM_ACTION_DISMISS = "android.intent.action.DISMISS_ALARM"
 ALARM_ACTION_SNOOZE = "android.intent.action.SNOOZE_ALARM"
@@ -122,9 +160,22 @@ def payload(message: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
     return result
 
 
+def delivery_payload(body: dict[str, Any]) -> dict[str, Any]:
+    """Prioritize interactive commands while respecting explicit raw settings."""
+    message = body["message"]
+    data = dict(body.get("data", {}))
+    if message.startswith("command_") and message not in BACKGROUND_COMMANDS:
+        data.setdefault("priority", "high")
+    if message in {"command_screen_on", "command_stop_tts", "command_media", "TTS"}:
+        data.setdefault("ttl", IMMEDIATE_DELIVERY["ttl"])
+    if data.get("ttl") == 0:
+        data["ttl"] = IMMEDIATE_DELIVERY["ttl"]
+    return {**body, "data": data} if data else dict(body)
+
+
 def tts_payload(text: str, playback_mode: str = "normal") -> dict[str, Any]:
     """Build an official Android Companion text-to-speech notification."""
-    data = {"tts_text": text}
+    data = {**IMMEDIATE_DELIVERY, "tts_text": text}
     if media_stream := TTS_PLAYBACK_MODES[playback_mode]:
         data["media_stream"] = media_stream
     return payload("TTS", data)
@@ -203,7 +254,10 @@ def dismiss_alarm_payload(data: dict[str, Any]) -> dict[str, Any]:
     if mode == "time":
         if alarm_time is None:
             raise vol.Invalid("Alarm time is required when dismissing by time")
-        hour_12 = alarm_time.hour % 12 or 12
+        # DeskClock treats 12 AM as noon. Only convert afternoon hours.
+        hour_12 = alarm_time.hour
+        if hour_12 > NOON_HOUR:
+            hour_12 -= NOON_HOUR
         extras.extend(
             [
                 f"{EXTRA_HOUR}:{hour_12}",
@@ -235,6 +289,8 @@ def snooze_alarm_payload(data: dict[str, Any]) -> dict[str, Any]:
 
 def set_timer_payload(data: dict[str, Any]) -> dict[str, Any]:
     """Build an Android AlarmClock set-timer intent."""
+    if data["duration"].microseconds:
+        raise vol.Invalid("Timer duration must use whole seconds")
     seconds = int(data["duration"].total_seconds())
     if not 1 <= seconds <= MAX_TIMER_SECONDS:
         raise vol.Invalid("Timer duration must be between 1 second and 24 hours")
@@ -283,6 +339,10 @@ def intent_payload(message: str, data: dict[str, Any]) -> dict[str, Any]:
         raise vol.Invalid("Intent action must not be empty")
     if message == "command_broadcast_intent" and not package:
         raise vol.Invalid("Package name is required for broadcast intents")
+    if message == "command_broadcast_intent" and (
+        data.get("uri") or data.get("mime_type")
+    ):
+        raise vol.Invalid("Companion supports URIs and MIME types only for activities")
     if class_name and not package:
         raise vol.Invalid("Package name is required when class name is set")
     if extras:

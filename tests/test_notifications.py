@@ -14,15 +14,18 @@ from custom_components.android_device_control.const import (
     NOTIFICATION_CONFIRMATION_KEY,
 )
 from custom_components.android_device_control.device import AndroidTarget
-from custom_components.android_device_control.notifications import (
-    AcknowledgementOptions,
-    NotificationManager,
+from custom_components.android_device_control.notification_payloads import (
     image_notification_payload,
     live_update_payload,
     notification_payload,
     progress_notification_payload,
     validate_actions,
 )
+from custom_components.android_device_control.notifications import (
+    AcknowledgementOptions,
+    NotificationManager,
+)
+from custom_components.android_device_control.sessions import target_to_dict
 
 
 class FakeBus:
@@ -118,7 +121,7 @@ def test_normal_and_urgent_notification_payloads() -> None:
             "timeout": 600,
         },
     }
-    assert urgent["data"] | {"ttl": 0, "priority": "high"} == urgent["data"]
+    assert urgent["data"] | {"ttl": 1, "priority": "high"} == urgent["data"]
 
 
 def test_action_validation_normalizes_and_rejects_unsafe_choices() -> None:
@@ -177,6 +180,7 @@ def test_progress_image_live_and_optional_flags_payloads() -> None:
     )["data"] == {
         "tag": "washer",
         "live_update": True,
+        "alert_once": True,
         "progress": 0,
         "progress_max": 2,
         "critical_text": "50%",
@@ -376,10 +380,10 @@ async def test_acknowledgement_repeats_immediately_then_stops_at_maximum(
     await session.task
 
     assert session.attempts_sent == 3
-    assert len(recorder.calls) == 4
+    assert len(recorder.calls) == 3
     assert manager.acknowledgements == {}
-    assert all(call[1]["data"]["ttl"] == 0 for call in recorder.calls[:3])
-    assert recorder.calls[-1][1]["message"] == "clear_notification"
+    assert all(call[1]["data"]["ttl"] == 1 for call in recorder.calls[:3])
+    assert session.action_token in manager.stale_acknowledgements
 
 
 async def test_acknowledgement_action_cancels_and_clears(phone: AndroidTarget) -> None:
@@ -396,7 +400,7 @@ async def test_acknowledgement_action_cancels_and_clears(phone: AndroidTarget) -
     assert manager.acknowledgements == {}
     assert recorder.calls[-1][1] == {
         "message": "clear_notification",
-        "data": {"tag": "door"},
+        "data": {"tag": "door", "priority": "high", "ttl": 1},
     }
     assert hass.bus.fired[-1][0] == EVENT_NOTIFICATION_ACKNOWLEDGED
     assert hass.bus.fired[-1][1]["attempts"] == 1
@@ -496,7 +500,7 @@ async def test_stale_and_malformed_persisted_prompts_are_pruned(
             "prompts": [
                 {
                     "session_id": "expired",
-                    "target": module._target_to_dict(phone),
+                    "target": target_to_dict(phone),
                     "tag": None,
                     "actions_by_token": {"ANDROID_DEVICE_CONTROL_ACTION_old": "yes"},
                     "created_at": 0,
@@ -506,7 +510,7 @@ async def test_stale_and_malformed_persisted_prompts_are_pruned(
             "confirmations": [
                 {
                     "session_id": "expired",
-                    "target": module._target_to_dict(phone),
+                    "target": target_to_dict(phone),
                     "tag": "old",
                     "created_at": 0,
                 },
@@ -527,7 +531,7 @@ async def test_stale_and_malformed_persisted_prompts_are_pruned(
     }
 
 
-async def test_acknowledgement_restart_clears_and_recognizes_late_action(
+async def test_restart_preserves_alert_and_recognizes_late_action(
     phone: AndroidTarget,
 ) -> None:
     store = FakeStore()
@@ -539,6 +543,7 @@ async def test_acknowledgement_restart_clears_and_recognizes_late_action(
     recorder = Recorder()
     restarted = NotificationManager(hass, recorder.send, store)
     await restarted._async_ensure_loaded()
+    assert not recorder.calls
     await restarted._async_handle_action(
         SimpleNamespace(data={"action": session.action_token})
     )

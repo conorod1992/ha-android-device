@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -57,7 +57,84 @@ class AndroidTarget:
     device_id: str
     device_name: str
     webhook_id: str
-    notify_service: str
+    notify_service: str | None
+    wear_os: bool = False
+
+
+def is_wear_os(data: Mapping[str, Any]) -> bool:
+    """Identify Wear builds without trusting an editable device name.
+
+    Official phone builds carry -full/-minimal. The Wear release is unflavoured
+    and adds one to the base version code (a multiple of six).
+    """
+    version = str(data.get(ATTR_APP_VERSION, ""))
+    model = str(data.get("model", ""))
+    if re.search(r"\bwear(?:[ _-]?os)?\b", version, re.IGNORECASE):
+        return True
+    if re.search(r"\b(?:pixel watch|galaxy watch|wear os)\b", model, re.IGNORECASE):
+        return True
+    match = re.fullmatch(r"20\d\d\.\d+\.\d+ \((\d{1,10})\)", version)
+    return bool(
+        match
+        and data.get("app_id") == "io.homeassistant.companion.android"
+        and int(match[1]) % 6 == 1
+    )
+
+
+def validate_wear_payload(target: AndroidTarget, body: dict[str, Any]) -> None:
+    """Only allow functionality handled by Wear's separate messaging client."""
+    message = body["message"]
+    command = message.startswith("command_") or message in {
+        "remove_channel",
+        "request_location_update",
+    }
+    supported = {
+        "command_stop_tts",
+        "command_beacon_monitor",
+        "command_ble_transmitter",
+        "command_update_sensors",
+    }
+    phone_fields = {"actions", "confirmation", "progress", "live_update", "image"}
+    if (command and message not in supported) or phone_fields.intersection(
+        body.get("data", {})
+    ):
+        raise _validation_error("unsupported_wear_os", device_name=target.device_name)
+
+
+def mobile_app_sender(hass: HomeAssistant) -> Any:
+    """Return Mobile App's rich payload sender, never a generic notify service."""
+    mobile = _mapping(hass.data.get(MOBILE_APP_DOMAIN))
+    return getattr(mobile.get("notify"), "async_send_message", None)
+
+
+def _route_available(hass: HomeAssistant, service: str | None) -> bool:
+    if service:
+        return hass.services.has_service("notify", service)
+    # Duplicate registration names can displace an otherwise healthy webhook.
+    return callable(mobile_app_sender(hass))
+
+
+def validate_delivery_route(hass: HomeAssistant, target: AndroidTarget) -> bool:
+    """Recheck a long-lived route and signal when to send by explicit webhook.
+
+    HA named notify services override the target list. A stale service name can
+    therefore address a different phone after a rename, reload or collision.
+    """
+    mobile = _mapping(hass.data.get(MOBILE_APP_DOMAIN))
+    notify = mobile.get("notify")
+    registered = getattr(notify, "registered_targets", None)
+    registered_device = _mapping(mobile.get(DATA_DEVICES)).get(target.webhook_id)
+    if getattr(registered_device, "id", None) != target.device_id:
+        raise _validation_error("registration_missing", device_name=target.device_name)
+    if (
+        isinstance(registered, Mapping)
+        and target.notify_service
+        and registered.get(target.notify_service) == target.webhook_id
+    ):
+        return False
+    if not callable(mobile_app_sender(hass)):
+        raise _validation_error("notify_target_missing", device_name=target.device_name)
+    return True
 
 
 def _device_name(device: Any, device_id: str) -> str:
@@ -183,7 +260,7 @@ def inspect_mobile_app_device(hass: HomeAssistant, device_id: str) -> dict[str, 
     push_supported = bool(registration["push_supported"])
     notify_service = registration["notify_service"]
     notify_target_available = bool(
-        notify_service and hass.services.has_service("notify", notify_service)
+        push_supported and _route_available(hass, notify_service)
     )
     ready = bool(
         device_exists
@@ -202,6 +279,17 @@ def inspect_mobile_app_device(hass: HomeAssistant, device_id: str) -> dict[str, 
         push_supported=push_supported,
         notify_target_available=notify_target_available,
     )
+    wear_os = is_android and is_wear_os(entry_data)
+    if wear_os:
+        observations.append(
+            "Wear OS supports basic notifications, speech, BLE and sensor updates. "
+            "Phone commands, action buttons and delivery receipts are unavailable."
+        )
+    if ready and not notify_service:
+        observations.append(
+            "No unique named notify service. Using the device's Mobile App webhook. "
+            "Check for duplicate Companion registration names."
+        )
     status = (
         "ready"
         if ready
@@ -236,6 +324,7 @@ def inspect_mobile_app_device(hass: HomeAssistant, device_id: str) -> dict[str, 
             "os_name": os_name,
             "os_version": os_version,
             "is_android": is_android,
+            "wear_os": wear_os,
             "app_name": entry_data.get(ATTR_APP_NAME),
             "app_version": entry_data.get(ATTR_APP_VERSION),
             "notify_service": (
@@ -254,21 +343,29 @@ def inspect_mobile_app_device(hass: HomeAssistant, device_id: str) -> dict[str, 
     }
 
 
-def discover_android_devices(hass: HomeAssistant) -> list[dict[str, Any]]:
-    """Discover current Android Mobile App registrations without contacting them."""
+def android_registrations(
+    hass: HomeAssistant,
+) -> Iterator[tuple[str, Mapping[str, Any]]]:
+    """Iterate current Android registrations, skipping incomplete reload state."""
     mobile_data = _mapping(hass.data.get(MOBILE_APP_DOMAIN))
     registrations = _mapping(mobile_data.get(DATA_CONFIG_ENTRIES))
     devices = _mapping(mobile_data.get(DATA_DEVICES))
-    discovered = []
     for webhook_id, registry_device in devices.items():
-        entry = registrations.get(webhook_id)
+        data = _mapping(getattr(registrations.get(webhook_id), "data", None))
+        device_id = getattr(registry_device, "id", None)
         if (
-            entry is None
-            or str(_mapping(entry.data).get(ATTR_OS_NAME, "")).casefold() != "android"
-            or not isinstance(getattr(registry_device, "id", None), str)
+            isinstance(device_id, str)
+            and str(data.get(ATTR_OS_NAME, "")).casefold() == "android"
         ):
-            continue
-        discovered.append(inspect_mobile_app_device(hass, registry_device.id))
+            yield device_id, data
+
+
+def discover_android_devices(hass: HomeAssistant) -> list[dict[str, Any]]:
+    """Discover current Android Mobile App registrations without contacting them."""
+    discovered = [
+        inspect_mobile_app_device(hass, device_id)
+        for device_id, _ in android_registrations(hass)
+    ]
     return sorted(discovered, key=lambda item: item["device_name"].casefold())
 
 
@@ -333,9 +430,7 @@ def resolve_android_target(hass: HomeAssistant, device_id: str) -> AndroidTarget
             "push_not_supported", device_name=device.name_by_user or device.name
         )
 
-    if notify_service is None or not hass.services.has_service(
-        "notify", notify_service
-    ):
+    if not _route_available(hass, notify_service):
         raise _validation_error(
             "notify_target_missing", device_name=device.name_by_user or device.name
         )
@@ -345,6 +440,7 @@ def resolve_android_target(hass: HomeAssistant, device_id: str) -> AndroidTarget
         device_name=device.name_by_user or device.name,
         webhook_id=webhook_id,
         notify_service=notify_service,
+        wear_os=is_wear_os(entry.data),
     )
 
 

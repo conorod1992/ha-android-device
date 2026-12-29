@@ -125,7 +125,7 @@ async def test_ringtone_payload_and_action_metadata_are_stable(
     ]
 
     assert len(sounds) == 3
-    assert all(sound["data"]["ttl"] == 0 for sound in sounds)
+    assert all(sound["data"]["ttl"] == 1 for sound in sounds)
     assert all(sound["data"]["priority"] == "high" for sound in sounds)
     assert all(sound["data"]["channel"] == "alarm_stream" for sound in sounds)
     assert {sound["data"]["tag"] for sound in sounds} == {FIND_PHONE_NOTIFICATION_TAG}
@@ -156,6 +156,8 @@ async def test_tts_uses_maximum_alarm_and_optional_control_notification(
     ]
     assert recorder.calls[-1][1]["data"] == {
         "tts_text": "Find me",
+        "priority": "high",
+        "ttl": 1,
         "media_stream": "alarm_stream_max",
     }
     assert recorder.calls[0][1]["data"]["actions"][0]["title"] == "Stop ringing"
@@ -906,3 +908,34 @@ def test_keyguard_discovery_uses_device_registry_metadata(
         find_phone_module._keyguard_entity_id(FakeHass(), phone)
         == "binary_sensor.pixel_9_keyguard_locked"
     )
+
+
+@pytest.mark.parametrize(
+    ("torch", "cleanup", "succeeds", "expect_off"),
+    [
+        (True, True, True, True),
+        (True, True, False, False),
+        (False, True, True, False),
+        (True, False, True, False),
+    ],
+)
+async def test_automatic_flashlight_cleanup_is_conditional(
+    monkeypatch, torch, cleanup, succeeds, expect_off
+):
+    sent = []
+
+    async def send(_target, body):
+        if body["message"] == "command_flashlight":
+            command = body["data"]["command"]
+            sent.append(command)
+            if not succeeds and command == "turn_on":
+                raise RuntimeError("unavailable")
+
+    monkeypatch.setattr(find_phone_module.asyncio, "wait_for", instant_timeout)
+    manager = FindPhoneManager(FakeHass(), send)
+    session = await manager.async_start(
+        AndroidTarget("test", "Phone", "webhook", "mobile_app_test"),
+        options(repeat=False, flashlight=torch, turn_off_flashlight=cleanup),
+    )
+    await session.task
+    assert ("turn_off" in sent) == expect_off

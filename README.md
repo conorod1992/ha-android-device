@@ -4,30 +4,29 @@ Control your Android phone or tablet from Home Assistant using simple, selectabl
 
 **Android Device Control** is a custom Home Assistant integration that makes the official Android commands built into the Home Assistant Companion App easier to use in automations and scripts.
 
-For example, you can:
+With Android Device Control you can
 
-- change ringer mode, volume, brightness, or screen timeout;
-- turn the flashlight or Bluetooth on or off;
-- request a location or sensor update;
-- create alarms and timers;
-- open apps, URLs, maps, settings, or Home Assistant entities;
-- send normal, urgent, actionable, or repeating notifications;
-- make a phone ring so you can find it;
-- speak text on the device;
-- use advanced Android intents when you need them.
+- change ringer mode, volume, brightness and screen timeout
+- control the flashlight and request sensor or location updates
+- set alarms and timers, open maps and launch apps
+- send a question to everyone home and use the first reply in the same script
+- repeat a notification until acknowledged and escalate an unanswered alert
+- ring a phone from a shared [Find phone card](#find-phone-card), speak a message or send an advanced intent.
 
 You normally **do not need to know your `notify.mobile_app_*` action name, Android intent syntax, webhook ID, or device ID**. Select your Android device in the Home Assistant action editor and the integration handles the mapping for you.
 
 > [!NOTE]
 > This integration does not install anything extra on your Android device. It uses the official Home Assistant Companion App and its existing notification-command support.
 
-[Open repository in HACS](https://my.home-assistant.io/redirect/hacs_repository/?owner=conorod1992&repository=ha-android-device&category=integration) · [Add integration after installation](https://my.home-assistant.io/redirect/config_flow_start/?domain=android_device_control)
+[Installation options](#installation) · [Open in standalone HACS](https://my.home-assistant.io/redirect/hacs_repository/?owner=conorod1992&repository=ha-android-device&category=integration) · [Add integration after installation](https://my.home-assistant.io/redirect/config_flow_start/?domain=android_device_control)
 
 ## Contents
 
+- [Upgrading from v2](#upgrading-from-v2)
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Getting started](#getting-started)
+- [Find phone card](#find-phone-card)
 - [Available actions](#available-actions)
 - [Permissions and Android limitations](#permissions-and-android-limitations)
 - [Notifications](#notifications)
@@ -40,6 +39,15 @@ You normally **do not need to know your `notify.mobile_app_*` action name, Andro
 - [Troubleshooting](#troubleshooting)
 - [Technical details](#technical-details)
 - [Development](#development)
+
+## Upgrading from v2
+
+Before upgrading, check any automations that send repeating alerts, use low-importance channels or call the old kiosk actions. See the [v3 migration checklist](docs/UPGRADING.md) for all changes and examples.
+
+- **Repeating alerts stay visible** after the last interval unless you set `clear_on_expiry: true`. Repeating after a restart is opt-in because it requires saving the notification content.
+- **Progress and Live Updates** request sound and vibration only on the first update. Use `alert_once: false` to request an alert on every update.
+- **Wake screen** leaves Companion’s Keep screen on preference alone unless you explicitly change it.
+- **The eight deprecated iOS kiosk actions have been removed.** Broadcast intents require a package and reject URI and MIME fields.
 
 ## Requirements
 
@@ -63,25 +71,22 @@ Some actions require extra Android permissions. For example, changing brightness
 
 ## Installation
 
-### HACS
+### Marketplace (Home Assistant 2026.11 and newer)
 
-If you already use HACS:
+1. Open **Settings → Marketplace** and search for **Android Device Control**.
+2. If it is missing, choose **Add from link**, connect GitHub if prompted and enter `https://github.com/conorod1992/ha-android-device`. Select **Add**. Choose **Integration** if asked for the type.
+3. Open **Android Device Control** and install it. Adding the link alone only lists the repository.
+4. Restart Home Assistant. For a first installation, go to **Settings → Devices & services → Add integration** and select **Android Device Control**. Keep your existing entry when updating.
 
-1. Open **HACS** in Home Assistant.
-2. Add this repository as a **custom repository**:
-   `https://github.com/conorod1992/ha-android-device`
-3. Choose **Integration** as the repository type.
-4. Install **Android Device Control**.
-5. Restart Home Assistant.
-6. Go to **Settings → Devices & services**.
-7. Select **Add integration**.
-8. Search for **Android Device Control** and complete setup.
+Home Assistant includes [Marketplace](https://www.home-assistant.io/integrations/marketplace/) on these versions. Skip the standalone HACS installation.
 
-If this is your first custom HACS repository, adding the repository only makes it available in HACS. You still need to install it, restart Home Assistant, and then add the integration under **Devices & services**.
+### Standalone HACS (Home Assistant 2026.7.2 through 2026.10)
+
+1. Open **HACS** and add `https://github.com/conorod1992/ha-android-device` under **Custom repositories** as an **Integration**.
+2. Find **Android Device Control** in HACS and download it.
+3. Restart Home Assistant. For a first installation, go to **Settings → Devices & services → Add integration** and select **Android Device Control**. Keep your existing entry when updating.
 
 ### Manual installation
-
-If you are not using HACS:
 
 1. Download or clone this repository.
 2. Copy the folder:
@@ -106,9 +111,7 @@ Inspect each named device for its registration, push support, and notify-target 
 
 ## Getting started
 
-Android Device Control is **action-only**. It does not create switches, buttons, or other normal Home Assistant entities.
-
-You use it inside an **automation** or **script**.
+Start with the actions in an **automation** or **script**. Home Assistant’s trigger picker also includes Android Device Control events. Dashboard controls are optional and off by default.
 
 ### Example using the Home Assistant UI
 
@@ -140,8 +143,25 @@ data:
 The examples below use YAML because it is compact and easy to copy, but the normal actions also provide Home Assistant UI fields and selectors.
 
 Advanced choices, notification delivery settings, intent extras, and Find Phone repeat
-tuning are grouped in collapsed sections. Expand them when needed; YAML field names
-remain flat and unchanged.
+tuning are grouped in collapsed sections. Expand them when needed. YAML field names remain flat.
+
+### Find phone card
+
+After installing or updating Android Device Control, restart Home Assistant and complete setup if needed. Refresh your browser or reopen Companion. The integration registers the card automatically. You do not need a separate frontend download, dashboard resource or dashboard entities.
+
+1. Edit a dashboard and select **Add card → By card**. Search for **Find phone**.
+2. Select the Android phones or tablets to include. Add an optional card title and nicknames, then choose ringing or speech and whether to use the flashlight.
+3. Save the card. Select a phone and tap **Ring** or **Speak**. Select the same phone to **Stop** it.
+
+<img src="docs/images/find-phone.png" alt="Find phone card with two phones, battery levels and an active search" width="360">
+
+The card follows Home Assistant’s light or dark theme. The indicator tracks the integration’s Find Phone session, including searches started by automations. [See the setup guide](docs/FIND_PHONE_CARD.md) for the visual editor, optional phone details, YAML and troubleshooting.
+
+### Optional dashboard controls
+
+In **Settings → Devices & services → Android Device Control**, open **Configure** and select the Android phones or tablets you want to control. Each selection adds a Find Phone button, a ringer mode selector and a media volume slider. Add these entities to a dashboard like any other entity.
+
+Enable the **Ringer mode** and **Volume level (music)** sensors in Companion to use the audio controls. Controls show the phone’s reported state and are unavailable without a valid sensor reading. Changing the selection updates only the controls. Removing a selection leaves the original Mobile App device and sensors in place.
 
 ## Available actions
 
@@ -152,7 +172,7 @@ The integration includes friendly actions for most supported tasks.
 | Action | What it does |
 | --- | --- |
 | `set_ringer_mode` | Set normal, vibrate, or silent mode |
-| `set_volume` | Set an Android audio-stream volume |
+| `set_volume` | Set a stream level or a percentage of the phone’s reported range |
 | `set_do_not_disturb` | Change Do Not Disturb mode |
 | `media_control` | Play, pause, skip, rewind, and more |
 | `speak` | Speak text using Companion App TTS |
@@ -209,7 +229,9 @@ The integration includes friendly actions for most supported tasks.
 | `prompt` | Send a notification with custom buttons |
 | `ask_yes_no` | Send a Yes/No notification |
 | `ask_choice` | Send a notification with up to three choices |
-| `ask_text` | Ask for a free-text notification reply |
+| `ask_text` | Ask for one or more text replies |
+| `ask_and_wait` | Return the first answer or a timeout to the calling script |
+| `test_phone` | Measure the round trip of a confirmed notification |
 | `notify_progress` | Create or update a tagged progress notification |
 | `notify_image` | Send an image attachment |
 | `notify_live_update` | Start or update an Android 16 Live Update |
@@ -242,12 +264,10 @@ The integration includes friendly actions for most supported tasks.
 
 Actions such as `dial_number`, `compose_sms`, `compose_email`, and `create_calendar_event` **open the appropriate Android screen**. They do not automatically place a call, send the message, send the email, or save the calendar event.
 
-### Deprecated kiosk actions
+### Removed kiosk actions
 
-Companion's `kiosk_*` commands are [iOS-only](https://companion.home-assistant.io/docs/integrations/ios-kiosk-mode/).
-Earlier versions incorrectly advertised them for Android. Existing action names remain
-registered so automations receive a clear error; they send no notification command.
-The raw command action also rejects these unsupported messages.
+The eight deprecated `kiosk_*` actions were iOS-only and have been removed.
+Replace these steps before upgrading. The raw action continues to reject them.
 
 For Android displays, use the supported brightness, volume, screen, and Companion page
 actions. See Companion's [Android Home App](https://companion.home-assistant.io/docs/integrations/android-home-app/)
@@ -298,19 +318,55 @@ Device manufacturers can add their own battery or background-execution restricti
 
 ## Notifications
 
-Notification forms offer **Show in Android Auto** (`car_ui`) and **Confirm delivery**
-where applicable. Confirmation emits `android_device_control_notification_received`
-with `device_id`, `tag`, and an opaque `session_id`. It means only that Companion
-reported receipt—not that Android displayed it or the user saw it. Each target gets a
-different correlation ID; minimal canonical device/tag mappings are retained for 24
-hours so late receipts remain unambiguous across Home Assistant restarts.
+### Choose recipients
 
-Actionable forms offer **Require device unlock**, which maps to Companion's
-`authenticationRequired` behavior (Android 12+). This is a device-UI requirement, not
-an additional security boundary. Generic `prompt.actions` remains available for
-advanced YAML; `ask_yes_no`, the three friendly `ask_choice` label/ID pairs, and
-`ask_text` are simpler for common cases. Legacy `ask_choice.choices` YAML remains
-supported; if both forms are supplied, the legacy `choices` list takes precedence.
+Pick one or more devices, or open **People and areas** in the notification action. These options work for notifications, questions, receipt tests and clearing or stopping tagged notifications. Device commands such as `find_phone` still require `device_id`.
+
+| Field | How the recipient list is built |
+| --- | --- |
+| `device_id` | Use one Mobile App device ID or a list of IDs. |
+| `person_entity_id` | Use a person such as `person.alex` or a list. A person’s linked Companion trackers take precedence. Without those trackers, the integration uses their HA user’s Android registrations that are not assigned to a person by a tracker. |
+| `area_id` | Use the registry areas assigned to Android devices. A phone’s current location does not change its assigned area. |
+| `home_only` | Filter the whole selection to devices linked to people currently in the `home` state. Used alone, this selects everyone home. |
+
+Recipients are combined and deduplicated when the action runs. An empty match raises an error and sends nothing. Check person and tracker links before sending private information, especially on shared accounts. Repeat sessions keep the original device selection.
+
+### Ask and use the first reply
+
+```yaml
+alias: Ask whoever is home
+sequence:
+  - action: android_device_control.ask_and_wait
+    data:
+      home_only: true
+      title: Parcel
+      message: Can you bring the parcel inside?
+      timeout: "00:02:00"
+    response_variable: answer
+  - if: "{{ answer.status == 'answered' and answer.action_id == 'yes' }}"
+    then:
+      - action: persistent_notification.create
+        data:
+          message: "Accepted on device {{ answer.device_id }}"
+```
+
+`ask_and_wait` requires a response variable. Choose `answer_type: yes_no` (default), `text` or `choice`. For `choice`, provide one to three `choices` with `id` and `title`. Answers include `status: answered`, `action_id`, `device_id`, `session_id`, `group_id`, `tag` and, for text, `response_text`. A wait defaults to one minute and is limited to one hour. A timeout returns `status: timeout`. An integration unload can return `status: cancelled`. Waiting scripts do not survive a Home Assistant restart.
+
+To send a question without blocking a script, use `ask_yes_no`, `ask_choice`, `ask_text` or `prompt`. Turn on `first_response_wins` to accept one reply and request cleanup on every selected device. Otherwise, each target can respond independently. Keep YAML IDs such as `"yes"` and `"no"` quoted.
+
+### Delivery and presentation
+
+Where supported, **Confirm delivery** requests a receipt. The `android_device_control_notification_received` event contains `device_id`, `tag` and a per-send `session_id`. It confirms receipt by Companion. Display, sound and a person reading the notification are separate outcomes. Correlation metadata is retained for up to 24 hours.
+
+Expand **Appearance, timing and extra data** for tap destinations (`click_action`), `group`, `color`, `icon`, `persistent`, `alert_once` and a `countdown`. Supply a tag for a persistent notification. A countdown sets a relative `when` and `chronometer` automatically. Alternatively supply `when` in Unix seconds, or use `when_relative: true` for a signed offset in seconds. `timeout` on an ordinary notification controls dismissal in seconds.
+
+Companion treats certain exact messages as commands. Notifications, questions and repeating alerts reject reserved messages such as `clear_notification`, `remove_channel`, `request_location_update`, `TTS` and `command_screen_on`. When displaying a templated value, add a label such as `Status: {{ value }}`. Use the dedicated action to send a command.
+
+Additional Companion fields go in the nested `data` object. Typed options take precedence. The integration reserves fields used for routing, commands, actions, confirmations, tags and managed progress. Cloud push strips unrecognized keys. For `importance: low` or `min`, choose a dedicated channel to protect the shared General channel.
+
+**Show in Android Auto** requests Companion’s `car_ui` behavior. On Android 12+, **Require device unlock** sets `authenticationRequired` for a button. This is a device UI safeguard. Use `prompt.actions` for an advanced list of buttons. Existing `ask_choice.choices` YAML takes precedence over the friendly label and ID fields.
+
+### Text replies, progress and Live Updates
 
 ```yaml
 action: android_device_control.ask_text
@@ -323,7 +379,7 @@ data:
 ```
 
 Replies emit `android_device_control_notification_action` with `action_id: reply` and
-`response_text`. The bounded prompt mapping survives Home Assistant restarts.
+`response_text`. By default the question closes after one reply. Set `allow_multiple_replies: true` on `ask_text` to keep replying for up to 24 hours. Every submitted reply fires an event, including repeated text. This option cannot be combined with `first_response_wins`. Use an explicit tag if you want to close it earlier with `clear_notification`.
 
 ```yaml
 action: android_device_control.notify_progress
@@ -336,9 +392,9 @@ data:
   maximum: 32
 ```
 
-Use the same tag for updates. Set `indeterminate: true` without current/maximum when
+Use the same tag for updates. Progress and Live Updates default to `alert_once: true`. Use `current: -1` to remove the progress bar. Set `indeterminate: true` without current/maximum when
 the amount is unknown. To send an attachment, use `notify_image` with `image` set to an
-HTTP(S), `/media/local`, `/local`, camera-proxy, or image-proxy path; Home Assistant
+HTTP(S), `/media/local`, `/local`, camera-proxy, or image-proxy path. Home Assistant
 does not fetch the file first.
 
 ```yaml
@@ -355,8 +411,7 @@ data:
 ```
 
 Live Updates require a current compatible Companion App and Android 16+. Dispatch
-success does not prove the update rendered; unsupported devices simply handle the
-payload according to their Companion/Android capabilities. Live Update tags must be
+requests the update. Android decides whether it can be displayed or promoted. Live Update tags must be
 1–64 letters, numbers, hyphens, or underscores.
 
 ### Normal notification
@@ -394,7 +449,7 @@ data:
   message: Close the garage door?
 ```
 
-For a custom choice:
+For custom buttons, supply up to three choices.
 
 ```yaml
 action: android_device_control.ask_choice
@@ -409,26 +464,24 @@ data:
       title: Work
 ```
 
-Android currently shows at most three notification action buttons, so choice actions are limited to three options.
+### Automation triggers
 
-When a user presses a button, the integration fires:
+In the automation editor, search for **Android Device Control**. Each trigger accepts optional device and tag filters. Answers can filter by `action_id`. Expiry can filter by `reason`.
 
-```text
-android_device_control_notification_action
-```
+| Trigger | YAML key | Existing event bus name |
+| --- | --- | --- |
+| Phone button pressed or reply sent | `android_device_control.notification_action` | `android_device_control_notification_action` |
+| Notification received | `android_device_control.notification_received` | `android_device_control_notification_received` |
+| Alert acknowledged | `android_device_control.notification_acknowledged` | `android_device_control_notification_acknowledged` |
+| Alert expired | `android_device_control.notification_expired` | `android_device_control_notification_expired` |
 
-The event includes `action_id`, `device_id`, `session_id`, and the optional `tag`.
-Text replies add `response_text`.
-
-See [complete notification examples](docs/NOTIFICATION_EXAMPLES.md) for a sending script
-using `response_variable` and an event automation that handles replies. It uses session
-IDs to keep concurrent answers distinct and listens independently of the sending script.
+The editor triggers expose `trigger.device_id`, `trigger.tag`, `trigger.session_id` and event-specific fields such as `trigger.action_id` or `trigger.response_text`. Raw event automations can continue to read `trigger.event.data`. See the [complete notification examples](docs/NOTIFICATION_EXAMPLES.md).
 
 ### Repeat until acknowledged
 
 `notify_until_acknowledged` sends a notification immediately and then repeats it until the user acknowledges it or the configured attempt limit is reached.
 
-By default it repeats every five minutes for up to five attempts.
+By default it sends at minutes 0, 5, 10, 15 and 20. If there is no acknowledgement after the final interval, the alert expires around minute 25. **The final notification stays on the phone** unless you opt into clearing it.
 
 ```yaml
 action: android_device_control.notify_until_acknowledged
@@ -442,7 +495,9 @@ data:
   max_attempts: 5
 ```
 
-To stop it explicitly:
+Use `stop_notify_until_acknowledged` to stop repeats and request a clear. If a newer question owns the same device and tag, Stop leaves it alone. Use `clear_notification` to dismiss that question explicitly.
+
+Up to 100 repeating alerts can be active across all devices, including first sends in progress. At the limit, replacing an existing device and tag still works. A new alert returns a dispatch error before sending to that device.
 
 ```yaml
 action: android_device_control.stop_notify_until_acknowledged
@@ -451,9 +506,15 @@ data:
   tag: freezer-door
 ```
 
-Repeating tasks are not resumed after a restart. Instead, the integration stores only bounded session identifiers and routing metadata, then clears stale managed notifications at startup. A late acknowledgement button remains recognizable for up to 24 hours. Prompt/yes-no/choice button mappings use the same 24-hour lifetime; notification titles and messages are not stored.
+An acknowledgement clears that device’s alert. With `first_response_wins: true` it also stops and clears the others. Replacing a device’s notification with the same tag retires its previous session. Keep unrelated tags distinct.
 
-The same expiry applies while Home Assistant stays running. An expired action is ignored.
+- **Expiry** fires once per device with `reason`, `attempts`, `tag`, `device_id` and `session_id`. Reasons are `attempts_exhausted`, `deadline_reached` and `restart`. A retained button can still acknowledge within 24 hours of the first attempt. Set `clear_on_expiry: true` to request removal at the end of the schedule.
+- **Restart or reload** stops repeating by default and reports `restart`. There is no automatic clearing at startup. Set `resume_after_restart: true` to resume at the current slot, skip missed retries and keep the original deadline. This saves the title, message and repeat options in HA storage until the repeats end.
+- **Escalation** can change the final repeat’s channel with `escalation_channel` or speak the message at maximum alarm volume with `escalation_speech: true`. These options need at least two attempts. To notify a backup person, use the [escalation blueprint](blueprints/automation/escalate_android_alert.yaml) or [a custom automation](docs/NOTIFICATION_EXAMPLES.md#escalate-to-another-person).
+
+If HA cannot read the session file, the integration preserves it and retries in the background. Actions that depend on saved sessions return an error until a read succeeds.
+
+The integration stores bounded routing and session metadata, including webhook IDs, for up to 24 hours. Regular prompt text and replies are excluded from this file. Removing the integration deletes the session file. Independently, Home Assistant logs, traces and backups may retain data.
 
 ## Find phone
 
@@ -515,7 +576,7 @@ data:
   device_id: YOUR_DEVICE_ID
 ```
 
-### Optional: faster automatic stop when unlocked
+### Faster automatic stop when unlocked
 
 For the quickest unlock detection, configure Android's `USER_PRESENT` broadcast on each target phone:
 
@@ -531,8 +592,11 @@ For the quickest unlock detection, configure Android's `USER_PRESENT` broadcast 
 
 If you do not configure this, Find Phone still works. The integration can use the Companion App's **Keyguard Locked** sensor as a fallback when available, and the **Stop ringing** button is always available.
 
-Find Phone sessions are held in memory. A Home Assistant restart stops future attempts.
-Natural attempt exhaustion clears the integration notification. Cleanup stops Companion TTS only for a known TTS-mode session. Because Companion does not report whether the flashlight was already on, Find Phone never turns it off automatically; use `turn_off_flashlight: true` with `stop_find_phone` only when that explicit state change is wanted.
+Find Phone sessions are held in memory. Restarting Home Assistant stops future attempts. Natural exhaustion clears the integration notification. Cleanup stops Companion speech only for a known speech session.
+
+If you set both `flashlight: true` and `turn_off_flashlight: true` on `find_phone`, the integration requests flashlight off when a session that dispatched the on command ends normally. Companion cannot report whether the light was already on. This can switch off a light someone was using. No automatic cleanup is sent during shutdown. You can explicitly pass `turn_off_flashlight: true` to `stop_find_phone` even after a restart.
+
+Screen wake preserves Companion’s **Keep screen on** setting. When using `turn_screen_on` directly, omit `keep_screen_on` to wake only, set it to `true` to enable the preference or set it to `false` to reset it.
 
 ## Open, share and send things to your phone
 
@@ -680,7 +744,7 @@ The Companion App does not expose a complete installed-app list to Home Assistan
 
 ## Alarms and timers
 
-Alarm and timer actions use Android's standard alarm-clock interface rather than private Google Clock commands.
+Alarm and timer actions use Android’s standard alarm-clock interface. When dismissing by time, a time like `"00:30:00"` sends hour zero with AM to distinguish it from noon. Different clock apps may interpret the intent differently.
 
 This means Android can normally choose a compatible clock app. You can also explicitly target Google Clock or provide another compatible package.
 
@@ -714,7 +778,7 @@ data:
   label: Pasta
 ```
 
-The integration supports timers from 1 second to 24 hours.
+The integration supports whole-second timers from 1 second to 24 hours. For a ten-minute timer you can also use `duration: 600` or `duration: "00:10:00"`. Duration fields accept standard Home Assistant formats, subject to the limits of each action.
 
 Compatibility varies between Android versions and clock apps. See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for detailed support information.
 
@@ -739,6 +803,20 @@ Playback modes include:
 Home Assistant can confirm dispatch, but Android audio state, TTS-engine availability, Companion settings, and device restrictions can still prevent speech.
 
 ## Checking device compatibility
+
+### Test delivery
+
+```yaml
+action: android_device_control.test_phone
+data:
+  device_id: YOUR_DEVICE_ID
+  timeout: 20
+response_variable: phone_test
+```
+
+**Test my phone** sends a short-lived high-priority notification. Use `phone_test.devices[0].status` to distinguish `received`, `timeout`, `cancelled` and `error`. Each result includes `received` and `latency_ms`. Latency is null without a receipt. The default wait is 20 seconds. The phone notification requests dismissal after 10 seconds. An absent receipt can mean a delayed or missing return event.
+
+### Inspect registration without sending
 
 If an action is not working, `check_device` can confirm whether Home Assistant can correctly resolve the selected Companion App registration.
 
@@ -806,7 +884,7 @@ data:
   extras: alarm_label:work,alarm_enabled:false
 ```
 
-You need to know the broadcast contract supported by the receiving Android app.
+Use the receiving app’s documented broadcast action and package. Companion supports an optional class and extras for broadcasts. Its URI and MIME fields only apply to `launch_activity`.
 
 ### Raw Companion command
 
@@ -829,7 +907,7 @@ Prefer a dedicated Android Device Control action whenever one exists. Dedicated 
 
 Make sure you:
 
-1. installed the repository in HACS rather than only adding it as a custom repository;
+1. installed the integration files after adding the repository to Marketplace or HACS;
 2. restarted Home Assistant after installation; and
 3. are using Home Assistant 2026.7.2 or newer.
 
@@ -863,7 +941,11 @@ Using the dedicated Android Device Control action instead of `send_command` is r
 
 ### Home Assistant says there is no Mobile App notification target
 
-Enable notifications in the Companion App and restart Home Assistant so the Mobile App notification action is registered.
+Check that Companion notifications are enabled and the registration is loaded. Run `check_device` for the specific phone. Two registrations can share a name. The integration uses the matching Mobile App webhook if a unique named service is unavailable. Distinct registration names make troubleshooting easier.
+
+### My device is a Wear OS watch
+
+Identifiable Wear OS registrations support basic notifications, clearing a tag, speech, sensor updates and supported BLE commands. The integration rejects phone-only commands, questions and confirmed delivery on these watches. Detection uses reported model and app metadata, so some watch builds can go unrecognized.
 
 ### One phone failed in an action targeting several devices
 
@@ -874,7 +956,7 @@ actions finish and log a warning naming failed devices and their reasons. Check
 **Settings → System → Logs**. Response-capable notification/share actions also return
 per-device results when a response variable is requested.
 
-If every target fails, the action raises an error. A single invalid target retains its
+If every target fails, most actions raise an error. `test_phone` returns per-device errors. A single invalid target normally retains its
 specific explanation, such as missing push support or a missing Mobile App registration.
 
 ### Find Phone does not stop immediately
@@ -913,11 +995,11 @@ Official Home Assistant Companion App
 Android
 ```
 
-The integration resolves the selected Home Assistant device through the Mobile App registration rather than constructing a `notify.mobile_app_*` name from the device's friendly name.
+The integration resolves the selected Home Assistant device through its Mobile App registration and rechecks the route at dispatch.
 
 This avoids relying on name matching and helps prevent accidentally targeting a different device with a similar name.
 
-For multi-device actions, each target is resolved and sent independently. A stale or failing target does not block valid devices, and the action raises only when every selected target is invalid or fails to dispatch. Notification actions that support responses include per-device status.
+For multi-device actions, each target is resolved and sent independently. A stale or failing target does not block valid devices, and notification actions can return per-device dispatch status. `ask_and_wait` returns a single answer, timeout or cancellation.
 
 ### Brightness
 
@@ -925,11 +1007,21 @@ The friendly `set_screen_brightness` action accepts **0–100%** and converts it
 
 Existing YAML using the older raw `level: 0..255` form remains supported for backwards compatibility, but new automations should use `brightness`.
 
-`set_volume` is different: Android audio streams use their own absolute volume levels rather than a universal percentage.
+### Audio stream volume
+
+```yaml
+action: android_device_control.set_volume
+data:
+  device_id: YOUR_DEVICE_ID
+  stream: media
+  percentage: 50
+```
+
+Use exactly one of `level` (an absolute Android volume step) or `percentage` (a whole number from 0 to 100). Percentage mode requires the matching enabled Companion volume sensor with a valid current reading and `min` and `max` attributes. The integration scales each phone separately and rounds to the nearest step. For a call stream with a minimum of 1, 0% requests level 1. Use `level` when a sensor is unavailable.
 
 ### Intent/provider behaviour
 
-`navigate_to` can use Android's standard map handling, Google Maps, or Waze.
+`show_map` and `navigate_to` preserve coordinate precision, including small decimal values. `navigate_to` can use Android’s standard map handling, Google Maps, or Waze. `compose_sms` encodes spaces as `%20` and literal plus signs as `%2B`. The receiving app controls how it renders the text.
 
 The generic/default option opens the destination using a suitable Android handler. Google Maps and Waze can explicitly request navigation using their public interfaces.
 
@@ -966,12 +1058,12 @@ ruff check .
 pytest
 ```
 
-The repository also runs HACS validation and hassfest in GitHub Actions.
+The repository also runs HACS validation and hassfest in GitHub Actions. The current-HA job adds one Node.js test of the official Android push relay. To include it locally, follow the pinned download and SHA-256 verification in [test.yml](.github/workflows/test.yml) and set `ADC_RELAY_PATH` to the verified `relay.cjs` file. The relay test runs offline after download. The same job also opens [the Find phone card test](tests/find_phone_card.html) in headless Chrome. To run it locally, open that HTML file in a browser and check that it displays `PASS`.
 
 Tests run against both the minimum and current stable Home Assistant, with a weekly
 compatibility run between code changes. The Release workflow runs those checks plus
 HACS/hassfest and the [Android emulator end-to-end suite](e2e/android/README.md)
-before publishing. Tests initialize Home Assistant before importing its
+before publishing. PRs run one pinned Android 15 job. The weekly Android 16 job uses the latest stable Companion APK and exercises Live Updates. Tests initialize Home Assistant before importing its
 validation library, matching server startup on current versions.
 
 Implementation and protocol behaviour are based on:

@@ -18,11 +18,12 @@ from homeassistant.const import (
     STATE_ON,
 )
 from homeassistant.core import Event, HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_state_change_event
 
-from .commands import payload, tts_payload
+from .commands import IMMEDIATE_DELIVERY, payload, tts_payload
 from .const import (
     DATA_FIND_PHONE_MANAGER,
     DOMAIN,
@@ -36,6 +37,7 @@ from .const import (
 )
 from .device import (
     DATA_CONFIG_ENTRIES,
+    DATA_DEVICES,
     MOBILE_APP_DOMAIN,
     AndroidTarget,
     resolve_android_targets,
@@ -53,6 +55,7 @@ SendCommand = Callable[[AndroidTarget, dict[str, Any]], Awaitable[None]]
 
 EVENT_ANDROID_INTENT_RECEIVED = "android.intent_received"
 USER_PRESENT_INTENT = "android.intent.action.USER_PRESENT"
+SIGNAL_FIND_PHONE = f"{DOMAIN}_find_phone_"
 KEYGUARD_LOCKED_UNIQUE_ID = "keyguard_locked"
 
 
@@ -81,6 +84,7 @@ class FindPhoneOptions:
     repeat_interval: float
     show_stop_action: bool
     stop_when_unlocked: bool = True
+    turn_off_flashlight: bool = False
 
     @property
     def attempts(self) -> int:
@@ -99,8 +103,14 @@ class FindPhoneSession:
     options: FindPhoneOptions
     task: asyncio.Task[None] | None = None
     attempts_sent: int = 0
+    flashlight_dispatched: bool = False
     keyguard_unsubscribe: Callable[[], None] | None = None
     stop_complete: asyncio.Event = field(default_factory=asyncio.Event)
+
+    @property
+    def cleanup_flashlight(self) -> bool:
+        """Only undo a dispatched torch request and only with explicit opt-in."""
+        return self.flashlight_dispatched and self.options.turn_off_flashlight
 
 
 class FindPhoneManager:
@@ -142,6 +152,12 @@ class FindPhoneManager:
         self, target: AndroidTarget, options: FindPhoneOptions
     ) -> FindPhoneSession:
         """Replace any existing device session and send its first attempt now."""
+        if target.wear_os:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="unsupported_wear_os",
+                translation_placeholders={"device_name": target.device_name},
+            )
         async with self._locks.get(target.device_id):
             ensure_running(self._closing)
             return await self._async_start_locked(target, options)
@@ -179,12 +195,14 @@ class FindPhoneManager:
                     dispatched
                     and options.sound_mode == "tts"
                     and options.show_stop_action
-                ):
+                ) or session.cleanup_flashlight:
                     # A quiet TTS control notification may have succeeded even
                     # though sound dispatch failed. Clear our notification
                     # without stopping unrelated speech.
                     await self._async_cleanup(
-                        target, clear_legacy=False, turn_off_flashlight=False
+                        target,
+                        clear_legacy=False,
+                        turn_off_flashlight=session.cleanup_flashlight,
                     )
             finally:
                 await self._async_stop_locked(session, cleanup=False)
@@ -203,7 +221,14 @@ class FindPhoneManager:
             self._async_repeat(session),
             f"{DOMAIN} Find Phone {target.device_id}",
         )
+        if self.sessions.get(target.device_id) is session:
+            self._publish(target.device_id, active=True)
         return session
+
+    def _publish(self, device_id: str, *, active: bool) -> None:
+        """Publish session activity without exposing phone or notification data."""
+        if isinstance(self.hass, HomeAssistant):
+            async_dispatcher_send(self.hass, SIGNAL_FIND_PHONE + device_id, active)
 
     async def async_stop(
         self, target: AndroidTarget, *, turn_off_flashlight: bool = False
@@ -250,8 +275,8 @@ class FindPhoneManager:
         tasks = [session.task for session in sessions if session.task is not None]
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        self.sessions.clear()
         for session in sessions:
+            self._remove_if_current(session)
             session.stop_complete.set()
 
     async def _async_repeat(self, session: FindPhoneSession) -> None:
@@ -306,7 +331,7 @@ class FindPhoneManager:
         """Send one attempt, isolating transient command failures."""
         commands: list[dict[str, Any]] = []
         if first and session.options.wake_screen:
-            commands.append(payload("command_screen_on", {"command": "reset"}))
+            commands.append(payload("command_screen_on"))
         if first and session.options.flashlight:
             commands.append(payload("command_flashlight", {"command": "turn_on"}))
         if (
@@ -324,7 +349,10 @@ class FindPhoneManager:
             if self._closing or session.stop_event.is_set():
                 return dispatched, sound_dispatched
             try:
+                command.setdefault("data", {}).update(IMMEDIATE_DELIVERY)
                 await self._send_command(session.target, command)
+                if command["message"] == "command_flashlight":
+                    session.flashlight_dispatched = True
                 dispatched += 1
                 if command is sound_command:
                     sound_dispatched = True
@@ -343,8 +371,6 @@ class FindPhoneManager:
             return tts_payload(session.options.message, "alarm_max")
 
         data: dict[str, Any] = {
-            "ttl": 0,
-            "priority": "high",
             "channel": "alarm_stream",
             "tag": FIND_PHONE_NOTIFICATION_TAG,
         }
@@ -419,7 +445,8 @@ class FindPhoneManager:
                         session.target,
                         clear_legacy=False,
                         stop_tts=session.options.sound_mode == "tts",
-                        turn_off_flashlight=turn_off_flashlight,
+                        turn_off_flashlight=turn_off_flashlight
+                        or session.cleanup_flashlight,
                     )
             finally:
                 self._remove_if_current(session)
@@ -507,6 +534,7 @@ class FindPhoneManager:
             if self._closing:
                 return
             try:
+                command.setdefault("data", {}).update(IMMEDIATE_DELIVERY)
                 await self._send_command(target, command)
             except Exception:  # noqa: BLE001 - cleanup commands are independent
                 _LOGGER.warning(
@@ -537,7 +565,10 @@ class FindPhoneManager:
             ),
             None,
         )
+        webhook = event.data.get("webhook_id")
         if matching_session is not None:
+            if webhook and webhook != matching_session.target.webhook_id:
+                return
             await self._async_stop_session(matching_session, cleanup=True)
             return
 
@@ -551,6 +582,16 @@ class FindPhoneManager:
             and metadata_session_id == session_id
             else None
         )
+        # Cloud push only preserves the action token, tag and server webhook.
+        # Resolve that webhook against the current Mobile App device registry.
+        if isinstance(webhook, str) and webhook:
+            devices = self.hass.data.get(MOBILE_APP_DOMAIN, {}).get(DATA_DEVICES, {})
+            registered = getattr(devices.get(webhook), "id", None)
+            if not registered or (
+                restart_device_id and registered != restart_device_id
+            ):
+                return
+            restart_device_id = registered
         current = (
             self.sessions.get(restart_device_id)
             if restart_device_id is not None
@@ -587,7 +628,10 @@ class FindPhoneManager:
                 exc_info=True,
             )
             return
-        if len(targets) != 1:
+        if len(targets) != 1 or (
+            event.data.get("webhook_id")
+            and event.data["webhook_id"] != targets[0].webhook_id
+        ):
             _LOGGER.warning(
                 "Ignoring ambiguous Find Phone notification action for device %s",
                 device_id,
@@ -614,6 +658,7 @@ class FindPhoneManager:
         """Remove a session without allowing an old task to remove its replacement."""
         if self.sessions.get(session.device_id) is session:
             self.sessions.pop(session.device_id, None)
+            self._publish(session.device_id, active=False)
 
 
 def _registration_device_id(hass: HomeAssistant, target: AndroidTarget) -> str | None:

@@ -3,10 +3,17 @@ name: Android end-to-end
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      latest:
+        description: Run latest stable Companion on Android 16
+        type: boolean
+        default: false
   workflow_call:
+  schedule:
+    - cron: "36 5 * * 2"
 
 concurrency:
-  group: android-e2e-${{ github.event.pull_request.number || github.ref }}
+  group: android-e2e-${{ github.event.pull_request.number || github.ref }}-${{ (github.event_name == 'schedule' || inputs.latest) && 'latest' || 'pinned' }}
   cancel-in-progress: true
 
 permissions:
@@ -14,7 +21,9 @@ permissions:
 
 jobs:
   companion:
-    name: Companion (Android 15 / API 35)
+    name: ${{ (github.event_name == 'schedule' || inputs.latest) && 'Companion (latest / API 36)' || 'Companion (Android 15 / API 35)' }}
+    env:
+      API_LEVEL: ${{ (github.event_name == 'schedule' || inputs.latest) && '36' || '35' }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -27,7 +36,20 @@ jobs:
         run: pip install pytest==8.4.1 pytest-asyncio==1.1.0 requests==2.32.5 uiautomator2==3.5.0 websocket-client==1.9.0
       - name: Pull complete Home Assistant runtime
         run: docker pull ghcr.io/home-assistant/home-assistant:2026.7.2
+      - name: Download latest stable official Companion APK
+        if: env.API_LEVEL == '36'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release=$(gh api repos/home-assistant/android/releases/latest)
+          tag=$(jq -er '.tag_name' <<< "$release")
+          digest=$(jq -er '.assets[] | select(.name == "app-minimal-release.apk") | .digest' <<< "$release")
+          [[ "$tag" =~ ^[0-9]{4}\.[0-9]+\.[0-9]+$ && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "Testing Companion $tag on Android 16"
+          gh release download "$tag" --repo home-assistant/android --pattern app-minimal-release.apk --output companion.apk
+          echo "${digest#sha256:}  companion.apk" | sha256sum --check
       - name: Download pinned official Companion APK
+        if: env.API_LEVEL == '35'
         run: |
           curl --fail --location --retry 3 -o companion.apk https://github.com/home-assistant/android/releases/download/2026.10.1/app-minimal-release.apk
           echo '0e8b7adc7430d3ff414b711d5ad25881c94df442fbce5952b70e580c7f208783  companion.apk' | sha256sum --check
@@ -39,7 +61,7 @@ jobs:
       - name: Run real Companion notification tests
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 35
+          api-level: ${{ env.API_LEVEL }}
           arch: x86_64
           target: google_apis
           profile: pixel_6
@@ -50,6 +72,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: companion-android-35
+          name: companion-android-${{ env.API_LEVEL }}
           path: e2e-artifacts/
           retention-days: 7

@@ -18,6 +18,7 @@ from custom_components.android_device_control.const import (
 from custom_components.android_device_control.device import AndroidTarget
 from custom_components.android_device_control.find_phone import FindPhoneManager
 from custom_components.android_device_control.notifications import NotificationManager
+from custom_components.android_device_control.sessions import ResponseGroup
 
 from .test_find_phone import options
 from .test_notifications import FakeHass, FakeStore, Recorder, ack_options
@@ -503,6 +504,8 @@ async def test_restored_acknowledgement_expires_during_uptime(monkeypatch, resou
     restarted = NotificationManager(hass, Recorder().send, store)
     managers.append(restarted)
     await restarted._async_ensure_loaded()
+    assert hass.bus.fired[-1][1]["reason"] == "restart"
+    hass.bus.fired.clear()
     monkeypatch.setattr(
         notify_module.time,
         "time",
@@ -539,3 +542,169 @@ async def test_unload_cancels_restore_and_rejects_queued_first_send(resources):
         await start
     assert not recorder.calls
     assert not manager.acknowledgements
+
+
+async def _question(manager, target, **kwargs):
+    return await manager.async_prompt(
+        target,
+        title="Door",
+        message="Open it?",
+        actions=[{"id": "answer", "title": "Answer"}],
+        tag=kwargs.pop("tag", None),
+        **kwargs,
+    )
+
+
+def _reply(session, text="yes"):
+    return SimpleNamespace(
+        data={
+            "action": next(iter(session.actions_by_token)),
+            "webhook_id": session.target.webhook_id,
+            "reply_text": text,
+        }
+    )
+
+
+async def test_group_questions_have_one_winner_across_reload(resources):
+    managers, _ = resources
+    store, recorder = FakeStore(), Recorder()
+    manager = NotificationManager(FakeHass(), recorder.send, store)
+    managers.append(manager)
+    group = ResponseGroup()
+    phone = await _question(manager, PHONE, group=group)
+    tablet = await _question(manager, TABLET, group=group)
+    await manager.async_shutdown()
+    restarted = NotificationManager(FakeHass(), recorder.send, store)
+    managers.append(restarted)
+    await asyncio.gather(
+        *(
+            restarted._async_handle_action(_reply(item))
+            for item in (phone, tablet, phone)
+        )
+    )
+    (event,) = restarted.hass.bus.fired
+    assert event[1]["group_id"] == group.group_id
+    assert event[1]["session_id"] in (phone.session_id, tablet.session_id)
+    assert not restarted.prompts
+    assert not store.data["prompts"]
+    assert {
+        body["data"]["tag"]
+        for _, body in recorder.calls
+        if body["message"] == "clear_notification"
+    } == {phone.display_tag, tablet.display_tag}
+
+
+async def test_group_winner_clears_a_slow_sibling_after_dispatch(resources):
+    managers, gates = resources
+    gate = Gate()
+    gates.append(gate)
+    recorder = Recorder()
+
+    async def send(target, body):
+        if target is TABLET and "actions" in body["data"]:
+            await gate.pause()
+        await recorder.send(target, body)
+
+    manager = NotificationManager(FakeHass(), send)
+    managers.append(manager)
+    group = ResponseGroup()
+    phone = await _question(manager, PHONE, group=group)
+    slow = asyncio.create_task(_question(manager, TABLET, group=group))
+    await gate.wait()
+    await manager._async_handle_action(_reply(phone))
+    gate.release.set()
+    tablet = await slow
+    await manager._async_handle_action(_reply(tablet))
+    assert len(manager.hass.bus.fired) == 1
+    assert not manager.prompts
+    assert [body["message"] for target, body in recorder.calls if target is TABLET] == [
+        "Open it?",
+        "clear_notification",
+    ]
+
+
+async def test_delayed_reply_clear_cannot_erase_a_reused_tag(resources, monkeypatch):
+    managers, _ = resources
+    recorder = Recorder()
+    manager = NotificationManager(FakeHass(), recorder.send)
+    managers.append(manager)
+    monkeypatch.setattr(notify_module, "REPLY_CLEAR_DELAY", 0.02)
+    question = await _question(manager, PHONE, tag="door", text_input=True)
+    closing = asyncio.create_task(manager._async_handle_action(_reply(question)))
+    await asyncio.sleep(0)
+    assert question.closed
+    await manager.async_send_notification(
+        PHONE, {"message": "New", "data": {"tag": "door"}}
+    )
+    await closing
+    assert [body["message"] for _, body in recorder.calls] == ["Open it?", "New"]
+
+
+async def test_multiple_inline_replies_are_deliberate_and_survive_reload(resources):
+    managers, _ = resources
+    store, recorder = FakeStore(), Recorder()
+    manager = NotificationManager(FakeHass(), recorder.send, store)
+    managers.append(manager)
+    question = await _question(manager, PHONE, text_input=True, multiple=True)
+    await manager._async_handle_action(_reply(question, "one"))
+    assert manager.hass.bus.fired[0][1]["response_text"] == "one"
+    await manager.async_shutdown()
+    restored = NotificationManager(FakeHass(), recorder.send, store)
+    managers.append(restored)
+    await restored._async_handle_action(_reply(question, "two"))
+    assert restored.hass.bus.fired[0][1]["response_text"] == "two"
+    assert len(recorder.calls) == 1
+    assert question.session_id in restored.prompts
+
+
+async def test_pending_alert_reserves_capacity_until_cancelled(resources, monkeypatch):
+    monkeypatch.setattr(notify_module, "MAX_PERSISTED_ACKNOWLEDGEMENTS", 1)
+    managers, gates = resources
+    gate = Gate()
+    gates.append(gate)
+    recorder = Recorder()
+
+    async def send(target, body):
+        if target == PHONE:
+            await gate.pause()
+        await recorder.send(target, body)
+
+    manager = NotificationManager(FakeHass(), send, FakeStore())
+    managers.append(manager)
+    first = asyncio.create_task(
+        manager.async_start_acknowledgement(PHONE, ack_options())
+    )
+    await gate.wait()
+    try:
+        with pytest.raises(HomeAssistantError, match="active alerts"):
+            await manager.async_start_acknowledgement(TABLET, ack_options())
+        assert not recorder.calls
+    finally:
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+    await manager.async_start_acknowledgement(TABLET, ack_options())
+    assert len(recorder.calls) == 1
+
+
+@pytest.mark.parametrize("reload", [False, True])
+async def test_delayed_alert_stop_preserves_new_question(resources, reload):
+    managers, _ = resources
+    recorder, store = Recorder(), FakeStore()
+    hass = FakeHass()
+    manager = NotificationManager(hass, recorder.send, store)
+    managers.append(manager)
+    await manager.async_start_acknowledgement(PHONE, ack_options(tag="door"))
+    question = await _question(manager, PHONE, tag="door")
+    assert not manager.acknowledgements
+    if reload:
+        await manager.async_shutdown()
+        manager = NotificationManager(hass, recorder.send, store)
+        managers.append(manager)
+    recorder.calls.clear()
+    assert not await manager.async_stop_acknowledgement(PHONE, "door")
+    assert not recorder.calls
+    await manager._async_handle_action(_reply(question))
+    assert hass.bus.fired[-1][1]["session_id"] == question.session_id
+    assert not await manager.async_stop_acknowledgement(TABLET, "door")
+    assert recorder.calls[-1][0] == TABLET
+    assert recorder.calls[-1][1]["message"] == "clear_notification"

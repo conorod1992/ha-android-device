@@ -1,9 +1,42 @@
 # Complete notification examples
 
-Create the receiving automation first, then run the sending script. Both examples use
-an Android device already registered with Home Assistant. Replace every
-`YOUR_DEVICE_ID` with that device's Home Assistant device ID. The device selector can
-fill this in when editing the action through the UI.
+Use the Home Assistant device selector to replace `YOUR_DEVICE_ID` with a registered Android device ID. Replace example people and areas with your own. The first script handles its answer directly. For the event-based examples, create the receiving automation before running the sending script.
+
+## Wait for an answer in a script
+
+The first person to respond wins. A timeout is a separate outcome, so a missing answer cannot be mistaken for a specific choice.
+
+```yaml
+alias: Choose a collection time
+mode: single
+sequence:
+  - action: android_device_control.ask_and_wait
+    data:
+      home_only: true
+      title: Collection
+      message: When should I collect the parcel?
+      answer_type: choice
+      choices:
+        - id: today
+          title: Today
+        - id: tomorrow
+          title: Tomorrow
+      timeout: "00:02:00"
+    response_variable: answer
+  - action: persistent_notification.create
+    data:
+      title: Collection
+      message: >-
+        {% if answer.status == 'answered' %}
+          {{ answer.device_id }} chose {{ answer.action_id }}.
+        {% elif answer.status == 'timeout' %}
+          No answer within two minutes.
+        {% else %}
+          The question was cancelled.
+        {% endif %}
+```
+
+For a text response use `answer_type: text`, remove `choices` and read `answer.response_text` when the status is `answered`. Use `answer_type: yes_no` for the built-in `"yes"` and `"no"` IDs. A wait ends on reload. Scripts do not resume after a Home Assistant restart.
 
 ## Ask a question and inspect the result
 
@@ -68,10 +101,9 @@ actions:
 The logical answer is `yes` or `no`, regardless of the visible button labels.
 Match the event's `session_id` with the successful device's returned `session_id`
 to identify a particular question. The notification ID above keeps answers from
-different sessions distinct. A tag controls which phone notification is replaced;
-it does not identify one unique session.
+different sessions distinct. A tag controls which phone notification is replaced. Use the session ID for correlation.
 
-For free text, replace the sending action with:
+For free text, use the following sending action.
 
 ```yaml
 action: android_device_control.ask_text
@@ -85,16 +117,77 @@ data:
 response_variable: prompt_result
 ```
 
-The same receiver then gets `action_id: reply` and `response_text`. Prompt mappings
-survive a Home Assistant restart and expire after 24 hours. No script waits for a
-button indefinitely.
+The same receiver gets `action_id: reply` and `response_text`. By default the notification closes after one reply. Add `allow_multiple_replies: true` to receive successive replies until the tag is cleared, replaced or the session expires. Duplicate text is treated as a new submission. Regular prompt mappings survive a restart and expire after 24 hours.
+
+## Escalate to another person
+
+This example uses one primary device. After the first attempt, the phone gets one final repeat on the chosen escalation channel. After one more interval without a response, the automation below sends a separate urgent message to a backup person. Android controls how the channel sounds.
+
+```yaml
+action: android_device_control.notify_until_acknowledged
+data:
+  device_id: YOUR_DEVICE_ID
+  title: Freezer
+  message: The freezer door is open.
+  tag: freezer-door
+  repeat_interval: 120
+  max_attempts: 2
+  escalation_channel: Household alerts
+  resume_after_restart: true
+```
+
+```yaml
+alias: Escalate the unanswered freezer alert
+mode: queued
+triggers:
+  - trigger: android_device_control.notification_expired
+    options:
+      device_id: YOUR_DEVICE_ID
+      tag: freezer-door
+actions:
+  - action: android_device_control.notify_urgent
+    data:
+      person_entity_id: person.alex
+      channel: Household alerts
+      title: Freezer
+      message: The freezer alert went unanswered. Please check the door.
+```
+
+The [importable blueprint](../blueprints/automation/escalate_android_alert.yaml) provides the same pattern with selectors. Open **Settings → Automations & scenes → Blueprints → Import blueprint** and paste the GitHub URL for the YAML file. For a local installation, copy the file under `config/blueprints/automation/android_device_control/` and reload automations.
+
+The backup action uses its own text to avoid passing the original alert content through the event bus. It has no repeat schedule and cannot trigger this expiry automation again. For groups, select one primary device to prevent duplicate escalations. Set `first_response_wins: true` on the original alert to clear the group after an acknowledgement. Expiry is per device. A late acknowledgement cannot recall a backup message already sent.
+
+## Send a countdown to a room
+
+```yaml
+action: android_device_control.notify
+data:
+  area_id: kitchen
+  title: Laundry
+  message: Washing finishes in ten minutes.
+  tag: laundry-timer
+  countdown: "00:10:00"
+  group: chores
+  icon: mdi:washing-machine
+  color: "#2196F3"
+  click_action: /lovelace/laundry
+  data:
+    visibility: private
+```
+
+Area targeting uses the devices’ assigned Home Assistant area. The countdown changes how Android displays the notification. It does not create an Android alarm.
 
 ## Check receipt separately
 
-Add `confirm_delivery: true` to a supported notification action. Listen for
-`android_device_control_notification_received`; its `device_id`, `tag`, and
-`session_id` identify the requested receipt. This confirms Companion receipt,
-not visible display, command execution, or a user response.
+```yaml
+action: android_device_control.test_phone
+data:
+  device_id: YOUR_DEVICE_ID
+  timeout: 20
+response_variable: receipt
+```
+
+Check `receipt.devices[0].received` and `receipt.devices[0].latency_ms`. A timeout means no matching receipt arrived before the deadline. For ordinary notifications set `confirm_delivery: true` and listen for `android_device_control_notification_received` or the editor trigger `android_device_control.notification_received`. The receipt only confirms that Companion reported receiving the message.
 
 `dispatched: true` only means that Home Assistant's notify action returned. Some
 transport errors are logged internally by Mobile App instead of being raised.

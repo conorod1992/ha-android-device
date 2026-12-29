@@ -159,7 +159,7 @@ def test_phone_sms_and_email_composition() -> None:
         == "tel:+353%201%20234%205678"
     )
     sms = data_of(sms_payload({"recipient": "+353123", "message": "Hello, café"}))
-    assert sms["intent_uri"] == "smsto:+353123?body=Hello%2C+caf%C3%A9"
+    assert sms["intent_uri"] == "smsto:+353123?body=Hello%2C%20caf%C3%A9"
     email = data_of(
         email_payload(
             {
@@ -267,4 +267,23 @@ def test_every_app_setting_targets_package(page: str) -> None:
     assert (
         result.get("intent_uri") == "package:com.example.app"
         or "com.example.app" in result["intent_extras"]
+    )
+
+
+@pytest.mark.parametrize("builder", [show_map_payload, navigate_payload])
+@pytest.mark.parametrize("provider", ["default", "waze", "google_maps"])
+def test_location_precision(builder, provider):
+    for lat, lon, expected in [
+        (37.7749295, -122.4194155, "37.7749295,-122.4194155"),
+        (0.0000005, -0.0000001, "0.0000005,-0.0000001"),
+    ]:
+        result = data_of(
+            builder({"latitude": lat, "longitude": lon, "provider": provider})
+        )
+        assert expected in result["intent_uri"].replace("%2C", ",")
+
+
+def test_sms_spaces_and_literal_plus():
+    assert data_of(sms_payload({"message": "A B+C"}))["intent_uri"].endswith(
+        "body=A%20B%2BC"
     )

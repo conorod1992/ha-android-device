@@ -8,6 +8,7 @@ import re
 from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from functools import partial
+from math import ceil
 from typing import Any
 
 import voluptuous as vol
@@ -17,19 +18,23 @@ from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 
 from .apps import packages_for, resolve_app
+from .audio import volume_level
 from .commands import (
     ALARM_SEARCH_MODES,
     BLE_SETTINGS,
     COMMON_APPS,
     DND_MODES,
     HIGH_ACCURACY_MODES,
+    IMMEDIATE_DELIVERY,
     MEDIA_COMMANDS,
     PERSISTENT_MODES,
+    RESERVED_NOTIFICATION_MESSAGES,
     RINGER_MODES,
     TTS_PLAYBACK_MODES,
     VOLUME_STREAMS,
     WEEKDAY_NUMBERS,
     ble_configuration_payload,
+    delivery_payload,
     dismiss_alarm_payload,
     dismiss_expired_timers_payload,
     intent_payload,
@@ -46,7 +51,14 @@ from .commands import (
     tts_payload,
 )
 from .const import *
-from .device import AndroidTarget, inspect_mobile_app_device, resolve_android_targets
+from .device import (
+    AndroidTarget,
+    inspect_mobile_app_device,
+    mobile_app_sender,
+    resolve_android_targets,
+    validate_delivery_route,
+    validate_wear_payload,
+)
 from .find_phone import (
     FindPhoneOptions,
     async_remove_find_phone_manager,
@@ -69,17 +81,23 @@ from .intents import (
     sms_payload,
     web_search_payload,
 )
+from .notification_payloads import (
+    action_id_string,
+    image_notification_payload,
+    live_update_payload,
+    notification_payload,
+    presentation_data,
+    progress_notification_payload,
+    validate_actions,
+)
 from .notifications import (
     AcknowledgementOptions,
     async_remove_notification_manager,
     get_notification_manager,
-    image_notification_payload,
-    live_update_payload,
-    notification_payload,
-    progress_notification_payload,
-    validate_actions,
 )
+from .recipients import notification_recipients
 from .runtime import DISPATCH_CONTEXT
+from .sessions import ResponseGroup
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -89,6 +107,7 @@ PACKAGE_ID_PATTERN = re.compile(
 )
 LIVE_UPDATE_TAG_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 MAX_ACTION_LABEL_LENGTH = 80
+MAX_PERCENTAGE = 100
 
 
 def _device_ids(value: Any) -> list[str]:
@@ -106,11 +125,40 @@ def _schema(fields: dict[Any, Any] | None = None) -> vol.Schema:
     return vol.Schema(BASE | (fields or {}), extra=vol.PREVENT_EXTRA)
 
 
+def _recipient_schema(fields: dict[Any, Any]) -> vol.Schema:
+    """Only notifications can expand a selection beyond explicit devices."""
+    return vol.Schema(
+        {
+            vol.Optional(ATTR_DEVICE_ID): _device_ids,
+            vol.Optional("person_entity_id"): vol.All(
+                cv.entities_domain("person"), vol.Length(min=1)
+            ),
+            vol.Optional("area_id"): vol.All(
+                cv.ensure_list, [_non_empty], vol.Length(min=1)
+            ),
+            vol.Optional("home_only", default=False): cv.boolean,
+            **fields,
+        },
+        extra=vol.PREVENT_EXTRA,
+    )
+
+
 def _non_empty(value: Any) -> str:
     result = cv.string(value).strip()
     if not result:
         raise vol.Invalid("Value must not be empty")
     return result
+
+
+def _notification_message(value: Any) -> str:
+    """Keep display text separate from Companion's command protocol."""
+    message = _non_empty(value)
+    if message in RESERVED_NOTIFICATION_MESSAGES:
+        raise vol.Invalid(
+            "Message is a reserved Companion command. Add descriptive text "
+            "or use the dedicated action."
+        )
+    return message
 
 
 def _live_update_tag(value: Any) -> str:
@@ -131,9 +179,30 @@ def _action_label(value: Any) -> str:
     return result
 
 
+def _duration(value: Any) -> timedelta:
+    """Accept standard HA durations without treating booleans as seconds."""
+    if isinstance(value, bool):
+        raise vol.Invalid("Use a duration or a number of seconds")
+    try:
+        duration = cv.positive_time_period(value)
+    except OverflowError as err:
+        raise vol.Invalid("Duration is out of range") from err
+    if duration <= timedelta(0):
+        raise vol.Invalid("Duration must be positive")
+    return duration
+
+
+def _wait_duration(value: Any) -> timedelta:
+    """Bound a blocking response action to one hour."""
+    duration = _duration(value)
+    if duration > timedelta(hours=1):
+        raise vol.Invalid("Waiting for a response is limited to one hour")
+    return duration
+
+
 def _find_phone_repeat_interval(value: Any) -> timedelta:
     """Validate and normalize the delay between Find Phone attempts."""
-    duration = cv.positive_time_period_dict(value)
+    duration = _duration(value)
     seconds = duration.total_seconds()
     if not MIN_FIND_PHONE_REPEAT_INTERVAL <= seconds <= MAX_FIND_PHONE_REPEAT_INTERVAL:
         raise vol.Invalid("Repeat interval must be between 3 seconds and 10 minutes")
@@ -142,7 +211,7 @@ def _find_phone_repeat_interval(value: Any) -> timedelta:
 
 def _ack_repeat_interval(value: Any) -> timedelta:
     """Validate the conservative managed-notification repeat interval."""
-    duration = cv.positive_time_period_dict(value)
+    duration = _duration(value)
     seconds = duration.total_seconds()
     if not MIN_ACK_REPEAT_INTERVAL <= seconds <= MAX_ACK_REPEAT_INTERVAL:
         raise vol.Invalid("Repeat interval must be between 1 minute and 1 hour")
@@ -253,14 +322,14 @@ async def _async_send(
     hass: HomeAssistant, target: AndroidTarget, notify_payload: dict[str, Any]
 ) -> None:
     """Dispatch one already validated command."""
-    _LOGGER.debug(
-        "Dispatching %s to Android device %s via notify.%s",
-        notify_payload["message"],
-        target.device_id,
-        target.notify_service,
-    )
-    service_data = dict(notify_payload)
+    _LOGGER.debug("Dispatching to Android device %s", target.device_id)
+    if target.wear_os:
+        validate_wear_payload(target, notify_payload)
+    service_data = delivery_payload(notify_payload)
     service_data["target"] = [target.webhook_id]
+    if validate_delivery_route(hass, target):
+        await mobile_app_sender(hass)(**service_data)
+        return
     await hass.services.async_call(
         "notify",
         target.notify_service,
@@ -271,7 +340,7 @@ async def _async_send(
 
 
 def _resolve_targets_independently(
-    hass: HomeAssistant, device_ids: list[str]
+    hass: HomeAssistant, device_ids: list[str], *, diagnostic: bool = False
 ) -> tuple[list[AndroidTarget], list[dict[str, Any]]]:
     """Resolve each selected device without one stale target blocking the rest."""
     targets: list[AndroidTarget] = []
@@ -295,7 +364,7 @@ def _resolve_targets_independently(
                 continue
             targets.append(target)
         except HomeAssistantError as err:
-            if len(unique_ids) == 1:
+            if len(unique_ids) == 1 and not diagnostic:
                 raise
             failures.append(
                 {
@@ -307,7 +376,7 @@ def _resolve_targets_independently(
                     "error": str(err),
                 }
             )
-    if not targets:
+    if not targets and not diagnostic:
         raise ServiceValidationError(
             translation_domain=DOMAIN,
             translation_key="targets_unavailable",
@@ -363,10 +432,15 @@ async def _async_dispatch_with_response(
     targets: list[AndroidTarget],
     notify_payload: dict[str, Any],
     resolution_failures: list[dict[str, Any]] | None = None,
+    *,
+    notification: bool = False,
 ) -> dict[str, Any]:
     """Dispatch to every target and describe dispatch, never device execution."""
+    sender = partial(_async_send, hass)
+    if notification:
+        sender = get_notification_manager(hass, sender).async_send_notification
     results = await asyncio.gather(
-        *(_async_send(hass, target, notify_payload) for target in targets),
+        *(sender(target, notify_payload) for target in targets),
         return_exceptions=True,
     )
     response = list(resolution_failures or [])
@@ -392,7 +466,7 @@ async def _async_notification(hass: HomeAssistant, call: ServiceCall) -> dict[st
     """Send a curated normal or urgent notification."""
     data = dict(call.data)
     targets, resolution_failures = _resolve_targets_independently(
-        hass, data.pop(ATTR_DEVICE_ID)
+        hass, notification_recipients(hass, data)
     )
     builders = {
         SERVICE_NOTIFY_PROGRESS: progress_notification_payload,
@@ -438,24 +512,97 @@ async def _async_notification(hass: HomeAssistant, call: ServiceCall) -> dict[st
         targets,
         notify_payload,
         resolution_failures,
+        notification=True,
     )
 
 
-async def _async_prompt(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any]:
-    """Send independent prompts and return their opaque session IDs."""
-    data = dict(call.data)
-    targets, devices = _resolve_targets_independently(hass, data.pop(ATTR_DEVICE_ID))
-    if call.service == SERVICE_ASK_YES_NO:
+async def _async_test_phone(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any]:
+    """Run receipt diagnostics independently on each device."""
+    targets, devices = _resolve_targets_independently(
+        hass, notification_recipients(hass, dict(call.data)), diagnostic=True
+    )
+    manager = get_notification_manager(hass, partial(_async_send, hass))
+    results = await asyncio.gather(
+        *(
+            manager.async_test_phone(t, call.data["timeout"].total_seconds())
+            for t in targets
+        ),
+        return_exceptions=True,
+    )
+    for target, result in zip(targets, results, strict=True):
+        if isinstance(result, BaseException):
+            devices.append(
+                {
+                    "device_id": target.device_id,
+                    "device_name": target.device_name,
+                    "error": str(result),
+                }
+            )
+        else:
+            devices.append(result)
+    for item in devices:
+        if "error" in item:
+            item.update(
+                status="error", received=False, latency_ms=None, session_id=None
+            )
+    return {"devices": devices}
+
+
+async def _async_ask_and_wait(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any]:
+    """Listen before sending and return the first answer to this script only."""
+    group = ResponseGroup(transient=True)
+    manager = get_notification_manager(hass, partial(_async_send, hass))
+    timeout = call.data["timeout"].total_seconds()
+    try:
+        result = await manager.async_wait_for_response(
+            group.group_id, partial(_async_prompt, hass, call, group=group), timeout
+        )
+        return {"group_id": group.group_id, **result}
+    finally:
+        manager.cancel_question(group)
+
+
+def _prompt_actions(service: str, data: dict[str, Any]) -> list[dict[str, str]]:
+    if service == SERVICE_ASK_YES_NO:
         actions = [
             {"id": "yes", "title": data["yes_label"]},
             {"id": "no", "title": data["no_label"]},
         ]
-    elif call.service == SERVICE_PROMPT:
+    elif service == SERVICE_PROMPT:
         actions = data["actions"]
-    elif call.service == SERVICE_ASK_TEXT:
+    elif service == SERVICE_ASK_TEXT:
         actions = [{"id": "reply", "title": data["reply_label"]}]
     else:
         actions = _friendly_choices(data)
+    return actions
+
+
+async def _async_prompt(
+    hass: HomeAssistant, call: ServiceCall, *, group: ResponseGroup | None = None
+) -> dict[str, Any]:
+    """Dispatch independently, optionally sharing a single response group."""
+    data = dict(call.data)
+    targets, devices = _resolve_targets_independently(
+        hass, notification_recipients(hass, data)
+    )
+    service = call.service
+    if service == SERVICE_ASK_AND_WAIT:
+        service = {
+            "yes_no": SERVICE_ASK_YES_NO,
+            "text": SERVICE_ASK_TEXT,
+            "choice": SERVICE_ASK_CHOICE,
+        }[data["answer_type"]]
+        data["timeout"] = max(1, ceil(data["timeout"].total_seconds()))
+        if ("choices" in data) != (service == SERVICE_ASK_CHOICE):
+            raise vol.Invalid("Provide choices only for a choice question")
+    elif data.get("first_response_wins"):
+        group = ResponseGroup()
+    if data.get("allow_multiple_replies") and group:
+        raise vol.Invalid("Use either multiple replies or first response wins")
+    actions = _prompt_actions(service, data)
+    presentation = presentation_data(data)
+    if group and group.transient:
+        presentation.update(IMMEDIATE_DELIVERY)
     manager = get_notification_manager(hass, partial(_async_send, hass))
     results = await asyncio.gather(
         *(
@@ -468,7 +615,10 @@ async def _async_prompt(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any
                 require_unlock=data["require_unlock"],
                 show_in_android_auto=data["show_in_android_auto"],
                 confirm_delivery=data["confirm_delivery"],
-                text_input=call.service == SERVICE_ASK_TEXT,
+                text_input=service == SERVICE_ASK_TEXT,
+                group=group,
+                multiple=data.get("allow_multiple_replies", False),
+                presentation=presentation,
             )
             for target in targets
         ),
@@ -484,6 +634,8 @@ async def _async_prompt(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any
             item["error"] = str(result)
         else:
             item["session_id"] = result.session_id
+            if group:
+                item["group_id"] = group.group_id
         devices.append(item)
     if not any(item["dispatched"] for item in devices):
         raise HomeAssistantError(
@@ -499,13 +651,24 @@ async def _async_notify_until_acknowledged(
 ) -> dict[str, Any]:
     """Start one bounded managed session per selected Android device."""
     data = dict(call.data)
-    targets, devices = _resolve_targets_independently(hass, data.pop(ATTR_DEVICE_ID))
+    targets, devices = _resolve_targets_independently(
+        hass, notification_recipients(hass, data)
+    )
+    if data["max_attempts"] == MIN_ACK_ATTEMPTS and (
+        data.get("escalation_channel") or data["escalation_speech"]
+    ):
+        raise vol.Invalid("Escalation requires at least two attempts")
     options = AcknowledgementOptions(
         title=data["title"],
         message=data["message"],
         tag=data["tag"],
         channel=data["channel"],
         acknowledgement_label=data["acknowledgement_label"],
+        clear_on_expiry=data["clear_on_expiry"],
+        resume_after_restart=data["resume_after_restart"],
+        escalation_channel=data.get("escalation_channel"),
+        escalation_speech=data["escalation_speech"],
+        group=ResponseGroup() if data["first_response_wins"] else None,
         repeat_interval=data["repeat_interval"].total_seconds(),
         max_attempts=data["max_attempts"],
     )
@@ -524,6 +687,8 @@ async def _async_notify_until_acknowledged(
             item["error"] = str(result)
         else:
             item.update({"session_id": result.session_id, "attempt": 1})
+            if options.group:
+                item["group_id"] = options.group.group_id
         devices.append(item)
     if not any(item["dispatched"] for item in devices):
         raise HomeAssistantError(
@@ -540,7 +705,7 @@ async def _async_stop_notify_until_acknowledged(
     """Stop selected managed sessions with restart-safe tag clearing."""
     data = dict(call.data)
     targets, resolution_failures = _resolve_targets_independently(
-        hass, data.pop(ATTR_DEVICE_ID)
+        hass, notification_recipients(hass, data)
     )
     manager = get_notification_manager(hass, partial(_async_send, hass))
     stopped = await asyncio.gather(
@@ -565,24 +730,41 @@ async def _async_handle(
 ) -> None:
     """Validate all devices, build once, and dispatch independently."""
     data = dict(call.data)
-    device_ids = data.pop(ATTR_DEVICE_ID)
+    device_ids = (
+        notification_recipients(hass, data)
+        if call.service == SERVICE_CLEAR_NOTIFICATION
+        else data.pop(ATTR_DEVICE_ID)
+    )
     targets, resolution_failures = _resolve_targets_independently(hass, device_ids)
     try:
         notify_payload = builder(data)
     except vol.Invalid as err:
         raise ServiceValidationError(str(err)) from err
 
+    sender = partial(_async_send, hass)
+    if notify_payload["message"] == "clear_notification":
+        sender = get_notification_manager(hass, sender).async_send_notification
     results = await asyncio.gather(
-        *(_async_send(hass, target, notify_payload) for target in targets),
+        *(sender(target, notify_payload) for target in targets),
         return_exceptions=True,
     )
+    _check_dispatch(notify_payload["message"], targets, results, resolution_failures)
+
+
+def _check_dispatch(
+    message: str,
+    targets: list[AndroidTarget],
+    results: list[Any],
+    resolution_failures: list[dict[str, Any]],
+) -> None:
+    """Report partial failures and fail the action if no device received a dispatch."""
     dispatch_failures = _result_failures(targets, results)
     failures = resolution_failures + dispatch_failures
     if len(dispatch_failures) == len(targets):
         device_names = _failure_device_names(failures)
         _LOGGER.warning(
             "Android command %s failed for %s",
-            notify_payload["message"],
+            message,
             device_names,
         )
         raise HomeAssistantError(
@@ -590,7 +772,47 @@ async def _async_handle(
             translation_key="dispatch_failed",
             translation_placeholders={"devices": device_names},
         )
-    _log_partial_failures(f"Android command {notify_payload['message']}", failures)
+    _log_partial_failures(f"Android command {message}", failures)
+
+
+def _percentage(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise vol.Invalid("Use a whole percentage from 0 to 100")
+    try:
+        number = float(value)
+    except (ValueError, OverflowError) as err:
+        raise vol.Invalid("Use a whole percentage from 0 to 100") from err
+    if not number.is_integer() or not 0 <= number <= MAX_PERCENTAGE:
+        raise vol.Invalid("Use a whole percentage from 0 to 100")
+    return int(number)
+
+
+async def _async_set_volume(hass: HomeAssistant, call: ServiceCall) -> None:
+    """Resolve stream limits separately for each targeted device."""
+    targets, failures = _resolve_targets_independently(hass, call.data[ATTR_DEVICE_ID])
+    stream = call.data["stream"]
+
+    async def send(target: AndroidTarget) -> None:
+        level = (
+            call.data["level"]
+            if "level" in call.data
+            else volume_level(hass, target, stream, call.data["percentage"])
+        )
+        await _async_send(
+            hass,
+            target,
+            payload(
+                "command_volume_level",
+                {"command": level, "media_stream": VOLUME_STREAMS[stream]},
+            ),
+        )
+
+    results = await asyncio.gather(
+        *(send(target) for target in targets), return_exceptions=True
+    )
+    if len(results) == 1 and isinstance(results[0], ServiceValidationError):
+        raise results[0]
+    _check_dispatch("command_volume_level", targets, results, failures)
 
 
 async def _async_handle_with_response(
@@ -619,6 +841,7 @@ async def _async_find_phone(hass: HomeAssistant, call: ServiceCall) -> None:
     options = FindPhoneOptions(
         wake_screen=data["wake_screen"],
         flashlight=data["flashlight"],
+        turn_off_flashlight=data["turn_off_flashlight"],
         sound_mode=data["sound_mode"],
         message=data["message"],
         repeat=data["repeat"],
@@ -691,6 +914,7 @@ def _register_find_phone_services(hass: HomeAssistant) -> None:
             {
                 vol.Optional("wake_screen", default=True): cv.boolean,
                 vol.Optional("flashlight", default=False): cv.boolean,
+                vol.Optional("turn_off_flashlight", default=False): cv.boolean,
                 vol.Optional("sound_mode", default="ringtone"): vol.In(
                     {"ringtone", "tts"}
                 ),
@@ -727,49 +951,90 @@ def _register_find_phone_services(hass: HomeAssistant) -> None:
 def _register_notification_services(hass: HomeAssistant) -> None:
     """Register curated notification actions and their shared manager."""
     get_notification_manager(hass, partial(_async_send, hass))
-    common_fields = {
-        vol.Optional("title", default=""): cv.string,
-        vol.Required("message"): _non_empty,
-        vol.Optional("tag"): _non_empty,
-        vol.Optional("channel"): _non_empty,
-        vol.Optional("importance"): vol.In({"min", "low", "default", "high", "max"}),
+    appearance = {
+        vol.Optional("click_action"): _non_empty,
+        vol.Optional("group"): _non_empty,
+        vol.Optional("color"): _non_empty,
+        vol.Optional("icon"): _non_empty,
+        vol.Optional("persistent"): cv.boolean,
+        vol.Optional("alert_once"): cv.boolean,
+        vol.Optional("countdown"): _duration,
+        vol.Optional("when"): vol.Coerce(int),
+        vol.Optional("when_relative"): cv.boolean,
+        vol.Optional("chronometer"): cv.boolean,
+        vol.Optional("data"): dict,
         vol.Optional("sticky", default=False): cv.boolean,
         vol.Optional("timeout"): vol.All(vol.Coerce(int), vol.Range(min=1, max=86400)),
         vol.Optional("show_in_android_auto", default=False): cv.boolean,
         vol.Optional("confirm_delivery", default=False): cv.boolean,
+    }
+    presentation_fields = appearance | {
+        vol.Optional("channel"): _non_empty,
+        vol.Optional("importance"): vol.In({"min", "low", "default", "high", "max"}),
+    }
+    common_fields = presentation_fields | {
+        vol.Optional("title", default=""): cv.string,
+        vol.Required("message"): _notification_message,
+        vol.Optional("tag"): _non_empty,
     }
     _register_action(
         hass,
         SERVICE_NOTIFY,
         partial(_async_notification, hass),
-        schema=_schema(common_fields),
+        schema=_recipient_schema(common_fields),
         supports_response=SupportsResponse.OPTIONAL,
     )
-    urgent_fields = {
+    urgent_fields = appearance | {
         vol.Optional("title", default=""): cv.string,
-        vol.Required("message"): _non_empty,
+        vol.Required("message"): _notification_message,
         vol.Optional("tag"): _non_empty,
         vol.Optional("channel", default="Urgent"): _non_empty,
         vol.Optional("importance", default="high"): vol.In({"default", "high", "max"}),
-        vol.Optional("sticky", default=False): cv.boolean,
-        vol.Optional("timeout"): vol.All(vol.Coerce(int), vol.Range(min=1, max=86400)),
-        vol.Optional("show_in_android_auto", default=False): cv.boolean,
-        vol.Optional("confirm_delivery", default=False): cv.boolean,
     }
     _register_action(
         hass,
         SERVICE_NOTIFY_URGENT,
         partial(_async_notification, hass),
-        schema=_schema(urgent_fields),
+        schema=_recipient_schema(urgent_fields),
         supports_response=SupportsResponse.OPTIONAL,
     )
-    prompt_base = {
+    _register_action(
+        hass,
+        SERVICE_TEST_PHONE,
+        partial(_async_test_phone, hass),
+        schema=_recipient_schema({vol.Optional("timeout", default=20): _wait_duration}),
+        supports_response=SupportsResponse.ONLY,
+    )
+    _register_action(
+        hass,
+        SERVICE_ASK_AND_WAIT,
+        partial(_async_ask_and_wait, hass),
+        schema=_recipient_schema(
+            {
+                vol.Required("title"): _non_empty,
+                vol.Required("message"): _notification_message,
+                vol.Optional("tag"): _non_empty,
+                vol.Optional("answer_type", default="yes_no"): vol.In(
+                    {"yes_no", "text", "choice"}
+                ),
+                vol.Optional("choices"): validate_actions,
+                vol.Optional("yes_label", default="Yes"): _action_label,
+                vol.Optional("no_label", default="No"): _action_label,
+                vol.Optional("reply_label", default="Reply"): _action_label,
+                vol.Optional("timeout", default=60): _wait_duration,
+                vol.Optional("require_unlock", default=False): cv.boolean,
+                vol.Optional("confirm_delivery", default=False): cv.boolean,
+                vol.Optional("show_in_android_auto", default=False): cv.boolean,
+            }
+        ),
+        supports_response=SupportsResponse.ONLY,
+    )
+    prompt_base = presentation_fields | {
+        vol.Optional("first_response_wins", default=False): cv.boolean,
         vol.Required("title"): _non_empty,
-        vol.Required("message"): _non_empty,
+        vol.Required("message"): _notification_message,
         vol.Optional("tag"): _non_empty,
         vol.Optional("require_unlock", default=False): cv.boolean,
-        vol.Optional("show_in_android_auto", default=False): cv.boolean,
-        vol.Optional("confirm_delivery", default=False): cv.boolean,
     }
     for name, extra in (
         (SERVICE_PROMPT, {vol.Required("actions"): validate_actions}),
@@ -786,6 +1051,8 @@ def _register_notification_services(hass: HomeAssistant) -> None:
                 vol.Optional("choices"): validate_actions,
                 **{
                     vol.Optional(f"choice_{number}_{part}"): _action_label
+                    if part == "label"
+                    else action_id_string
                     for number in range(1, 4)
                     for part in ("label", "id")
                 },
@@ -793,26 +1060,22 @@ def _register_notification_services(hass: HomeAssistant) -> None:
         ),
         (
             SERVICE_ASK_TEXT,
-            {vol.Optional("reply_label", default="Reply"): _action_label},
+            {
+                vol.Optional("reply_label", default="Reply"): _action_label,
+                vol.Optional("allow_multiple_replies", default=False): cv.boolean,
+            },
         ),
     ):
         _register_action(
             hass,
             name,
             partial(_async_prompt, hass),
-            schema=_schema(prompt_base | extra),
+            schema=_recipient_schema(prompt_base | extra),
             supports_response=SupportsResponse.OPTIONAL,
         )
-    presentation_fields = {
-        vol.Optional("channel"): _non_empty,
-        vol.Optional("importance"): vol.In({"min", "low", "default", "high", "max"}),
-        vol.Optional("sticky", default=False): cv.boolean,
-        vol.Optional("show_in_android_auto", default=False): cv.boolean,
-        vol.Optional("confirm_delivery", default=False): cv.boolean,
-    }
     progress_fields = presentation_fields | {
         vol.Optional("title", default=""): cv.string,
-        vol.Required("message"): _non_empty,
+        vol.Required("message"): _notification_message,
         vol.Required("tag"): _non_empty,
         vol.Optional("current"): vol.Coerce(int),
         vol.Optional("maximum"): vol.Coerce(int),
@@ -820,18 +1083,17 @@ def _register_notification_services(hass: HomeAssistant) -> None:
     }
     image_fields = presentation_fields | {
         vol.Optional("title", default=""): cv.string,
-        vol.Required("message"): _non_empty,
+        vol.Required("message"): _notification_message,
         vol.Optional("tag"): _non_empty,
         vol.Required("image"): _non_empty,
     }
     live_fields = presentation_fields | {
         vol.Required("title"): _non_empty,
-        vol.Required("message"): _non_empty,
+        vol.Required("message"): _notification_message,
         vol.Required("tag"): _live_update_tag,
         vol.Optional("current"): vol.Coerce(int),
         vol.Optional("maximum"): vol.Coerce(int),
         vol.Optional("critical_text"): cv.string,
-        vol.Optional("icon"): cv.string,
     }
     for name, fields in (
         (SERVICE_NOTIFY_PROGRESS, progress_fields),
@@ -842,18 +1104,23 @@ def _register_notification_services(hass: HomeAssistant) -> None:
             hass,
             name,
             partial(_async_notification, hass),
-            schema=_schema(fields),
+            schema=_recipient_schema(fields),
             supports_response=SupportsResponse.OPTIONAL,
         )
     _register_action(
         hass,
         SERVICE_NOTIFY_UNTIL_ACKNOWLEDGED,
         partial(_async_notify_until_acknowledged, hass),
-        schema=_schema(
+        schema=_recipient_schema(
             {
                 vol.Required("title"): _non_empty,
-                vol.Required("message"): _non_empty,
+                vol.Required("message"): _notification_message,
                 vol.Optional("tag", default=DEFAULT_ACK_NOTIFICATION_TAG): _non_empty,
+                vol.Optional("resume_after_restart", default=False): cv.boolean,
+                vol.Optional("clear_on_expiry", default=False): cv.boolean,
+                vol.Optional("first_response_wins", default=False): cv.boolean,
+                vol.Optional("escalation_channel"): _non_empty,
+                vol.Optional("escalation_speech", default=False): cv.boolean,
                 vol.Optional(
                     "channel", default=DEFAULT_ACK_NOTIFICATION_CHANNEL
                 ): _non_empty,
@@ -876,7 +1143,7 @@ def _register_notification_services(hass: HomeAssistant) -> None:
         hass,
         SERVICE_STOP_NOTIFY_UNTIL_ACKNOWLEDGED,
         partial(_async_stop_notify_until_acknowledged, hass),
-        schema=_schema(
+        schema=_recipient_schema(
             {vol.Optional("tag", default=DEFAULT_ACK_NOTIFICATION_TAG): _non_empty}
         ),
         supports_response=SupportsResponse.OPTIONAL,
@@ -896,11 +1163,6 @@ def _register_action(
     async def handle(call: ServiceCall) -> Any:
         token = DISPATCH_CONTEXT.set(call.context)
         try:
-            if name.startswith("kiosk_"):
-                raise ServiceValidationError(
-                    translation_domain=DOMAIN,
-                    translation_key="unsupported_kiosk",
-                )
             return await handler(call)
         except vol.Invalid as err:
             raise ServiceValidationError(str(err)) from err
@@ -947,21 +1209,17 @@ def async_register_services(
         _schema({vol.Required("mode"): vol.In(RINGER_MODES)}),
         lambda data: payload("command_ringer_mode", {"command": data["mode"]}),
     )
-    _register(
+    stream = {vol.Required("stream"): vol.In(VOLUME_STREAMS)}
+    _register_action(
         hass,
         SERVICE_SET_VOLUME,
-        _schema(
-            {
-                vol.Required("stream"): vol.In(VOLUME_STREAMS),
-                vol.Required("level"): vol.All(vol.Coerce(int), vol.Range(min=0)),
-            }
-        ),
-        lambda data: payload(
-            "command_volume_level",
-            {
-                "media_stream": VOLUME_STREAMS[data["stream"]],
-                "command": data["level"],
-            },
+        partial(_async_set_volume, hass),
+        schema=vol.Any(
+            _schema(
+                stream
+                | {vol.Required("level"): vol.All(vol.Coerce(int), vol.Range(min=0))}
+            ),
+            _schema(stream | {vol.Required("percentage"): _percentage}),
         ),
     )
     _register(
@@ -986,11 +1244,6 @@ def async_register_services(
         SERVICE_STOP_TTS: "command_stop_tts",
         SERVICE_REQUEST_LOCATION_UPDATE: "request_location_update",
         SERVICE_UPDATE_SENSORS: "command_update_sensors",
-        SERVICE_KIOSK_SHOW_SCREENSAVER: "kiosk_show_screensaver",
-        SERVICE_KIOSK_HIDE_SCREENSAVER: "kiosk_hide_screensaver",
-        SERVICE_KIOSK_HIDE_CAMERA: "kiosk_hide_camera",
-        SERVICE_KIOSK_RELOAD: "kiosk_reload",
-        SERVICE_KIOSK_DEFAULT: "kiosk_default",
     }
     for service_name, message in simple_messages.items():
         _register(
@@ -1000,10 +1253,12 @@ def async_register_services(
     _register(
         hass,
         SERVICE_TURN_SCREEN_ON,
-        _schema({vol.Optional("keep_screen_on", default=False): cv.boolean}),
+        _schema({vol.Optional("keep_screen_on"): cv.boolean}),
         lambda data: payload(
             "command_screen_on",
-            {"command": "keep_screen_on" if data["keep_screen_on"] else "reset"},
+            {"command": "keep_screen_on" if data["keep_screen_on"] else "reset"}
+            if "keep_screen_on" in data
+            else None,
         ),
     )
     _register(
@@ -1030,7 +1285,7 @@ def async_register_services(
     _register(
         hass,
         SERVICE_SET_SCREEN_TIMEOUT,
-        _schema({vol.Required("duration"): cv.positive_time_period_dict}),
+        _schema({vol.Required("duration"): _duration}),
         lambda data: screen_timeout_payload(data["duration"]),
     )
     for name, message in {
@@ -1153,9 +1408,7 @@ def async_register_services(
     _register(
         hass,
         SERVICE_SNOOZE_ALARM,
-        _schema(
-            {vol.Optional("duration"): cv.positive_time_period_dict} | _clock_fields()
-        ),
+        _schema({vol.Optional("duration"): _duration} | _clock_fields()),
         snooze_alarm_payload,
     )
     _register(
@@ -1169,7 +1422,7 @@ def async_register_services(
         SERVICE_SET_TIMER,
         _schema(
             {
-                vol.Required("duration"): cv.positive_time_period_dict,
+                vol.Required("duration"): _duration,
                 vol.Optional("label"): cv.string,
                 vol.Optional("skip_ui", default=False): cv.boolean,
             }
@@ -1204,18 +1457,27 @@ def async_register_services(
     )
     intent_fields = {
         vol.Required("intent_action"): _non_empty,
-        vol.Optional("package_name"): cv.string,
         vol.Optional("class_name"): cv.string,
-        vol.Optional("uri"): cv.string,
-        vol.Optional("mime_type"): cv.string,
         vol.Optional("extras"): cv.string,
         vol.Optional("structured_extras", default=[]): [dict],
     }
-    _register(hass, SERVICE_LAUNCH_ACTIVITY, _schema(intent_fields), _activity_builder)
+    _register(
+        hass,
+        SERVICE_LAUNCH_ACTIVITY,
+        _schema(
+            intent_fields
+            | {
+                vol.Optional("package_name"): cv.string,
+                vol.Optional("uri"): cv.string,
+                vol.Optional("mime_type"): cv.string,
+            }
+        ),
+        _activity_builder,
+    )
     _register(
         hass,
         SERVICE_SEND_BROADCAST_INTENT,
-        _schema(intent_fields),
+        _schema(intent_fields | {vol.Required("package_name"): _non_empty}),
         _broadcast_builder,
     )
     _register(
@@ -1243,7 +1505,7 @@ def async_register_services(
     _register(
         hass,
         SERVICE_CLEAR_NOTIFICATION,
-        _schema({vol.Required("tag"): _non_empty}),
+        _recipient_schema({vol.Required("tag"): _non_empty}),
         lambda data: payload("clear_notification", {"tag": data["tag"]}),
     )
     _register(
@@ -1252,28 +1514,6 @@ def async_register_services(
         _schema({vol.Required("channel"): _non_empty}),
         lambda data: payload("remove_channel", {"channel": data["channel"]}),
     )
-    _register(
-        hass,
-        SERVICE_KIOSK_SHOW_CAMERA,
-        _schema({vol.Required("entity_id"): cv.entity_id}),
-        lambda data: payload("kiosk_show_camera", {"entity_id": data["entity_id"]}),
-    )
-    for name, message, field in (
-        (SERVICE_KIOSK_SET_BRIGHTNESS, "kiosk_set_brightness", "level"),
-        (SERVICE_KIOSK_SET_VOLUME, "kiosk_set_volume", "volume"),
-    ):
-        _register(
-            hass,
-            name,
-            _schema(
-                {
-                    vol.Required(field): vol.All(
-                        vol.Coerce(float), vol.Range(min=0, max=100)
-                    )
-                }
-            ),
-            lambda data, msg=message, key=field: payload(msg, {key: data[key]}),
-        )
     _register(
         hass,
         SERVICE_SEND_COMMAND,

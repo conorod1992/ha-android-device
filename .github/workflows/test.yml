@@ -43,4 +43,16 @@ jobs:
       - run: python -m pip install -r requirements_test.txt
       - name: Upgrade Home Assistant to current stable
         run: python -m pip install --upgrade homeassistant
+      - name: Check Find Phone card in the runner's Chrome
+        run: |
+          timeout 30 google-chrome --headless --disable-gpu --virtual-time-budget=3000 --dump-dom \
+            "file://$PWD/tests/find_phone_card.html" > "$RUNNER_TEMP/card.html"
+          grep -F '<output>PASS</output>' "$RUNNER_TEMP/card.html" || { head -c 400 "$RUNNER_TEMP/card.html"; exit 1; }
+      - name: Fetch and verify the official Android push transformer
+        run: |
+          curl --fail --location --retry 3 -o "$RUNNER_TEMP/relay.cjs" \
+            https://raw.githubusercontent.com/home-assistant/mobile-apps-fcm-push/9909bdf4a1b98cc2eee774582e7c498c63f4b713/functions/android.js
+          echo "071f1273f8973572c57597f0f6db1bf25f3f5fcb8ed9a498ae9afa6b27b2f72e  $RUNNER_TEMP/relay.cjs" | sha256sum --check
       - run: pytest
+        env:
+          ADC_RELAY_PATH: ${{ runner.temp }}/relay.cjs

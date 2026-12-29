@@ -5,12 +5,15 @@ from types import SimpleNamespace
 
 import pytest
 import voluptuous as vol
-from homeassistant.core import ServiceCall, SupportsResponse
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.core import ServiceCall, State, SupportsResponse
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
+from custom_components.android_device_control import audio
 from custom_components.android_device_control import services as services_module
 from custom_components.android_device_control.const import DOMAIN
 from custom_components.android_device_control.device import AndroidTarget
+
+from .mobile_app import register_routes
 
 
 class FakeServices:
@@ -75,6 +78,7 @@ async def hass(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.setattr(
         services_module, "resolve_android_targets", lambda hass, ids: [target]
     )
+    register_routes(instance, target)
     services_module.async_register_services(instance)
     yield instance
     await services_module.async_remove_find_phone_manager(instance)
@@ -121,7 +125,7 @@ async def test_normal_and_urgent_notification_services_return_dispatch_status(
     assert hass.services.calls[-1][2]["data"] == {
         "channel": "Urgent",
         "importance": "high",
-        "ttl": 0,
+        "ttl": 1,
         "priority": "high",
     }
 
@@ -131,6 +135,7 @@ async def test_multi_device_confirmation_dispatch_uses_unique_tokens(
 ) -> None:
     first = AndroidTarget("ha-one", "One", "webhook-one", "mobile_app_one")
     second = AndroidTarget("ha-two", "Two", "webhook-two", "mobile_app_two")
+    register_routes(hass, first, second)
     monkeypatch.setattr(
         services_module,
         "resolve_android_targets",
@@ -546,29 +551,6 @@ async def test_dedicated_ble_actions_match_generic_command(
             {"channel": "Motion"},
             {"message": "remove_channel", "data": {"channel": "Motion"}},
         ),
-        ("kiosk_show_screensaver", {}, {"message": "kiosk_show_screensaver"}),
-        ("kiosk_hide_screensaver", {}, {"message": "kiosk_hide_screensaver"}),
-        (
-            "kiosk_show_camera",
-            {"entity_id": "camera.front_door"},
-            {
-                "message": "kiosk_show_camera",
-                "data": {"entity_id": "camera.front_door"},
-            },
-        ),
-        ("kiosk_hide_camera", {}, {"message": "kiosk_hide_camera"}),
-        (
-            "kiosk_set_brightness",
-            {"level": 20},
-            {"message": "kiosk_set_brightness", "data": {"level": 20.0}},
-        ),
-        (
-            "kiosk_set_volume",
-            {"volume": 30},
-            {"message": "kiosk_set_volume", "data": {"volume": 30.0}},
-        ),
-        ("kiosk_reload", {}, {"message": "kiosk_reload"}),
-        ("kiosk_default", {}, {"message": "kiosk_default"}),
         (
             "send_command",
             {"command": "command_future", "data": {"answer": 42}},
@@ -579,13 +561,21 @@ async def test_dedicated_ble_actions_match_generic_command(
 async def test_every_action_payload(
     hass: SimpleNamespace, service: str, data: dict, expected: dict
 ) -> None:
-    if service.startswith("kiosk_"):
-        with pytest.raises(HomeAssistantError) as error:
-            await call_action(hass, service, data)
-        assert error.value.translation_key == "unsupported_kiosk"
-        assert not hass.services.calls
-        return
     outgoing = await call_action(hass, service, data)
+    if expected["message"] == "TTS":
+        expected["data"].update(priority="high", ttl=1)
+    if expected["message"].startswith("command_") and service not in {
+        "update_sensors",
+        "set_high_accuracy_mode",
+        "set_high_accuracy_interval",
+        "set_ble_transmitter",
+        "configure_ble_transmitter",
+        "set_beacon_monitor",
+        "set_persistent_connection",
+    }:
+        expected.setdefault("data", {})["priority"] = "high"
+        if service in {"turn_screen_on", "stop_tts", "media_control"}:
+            expected["data"]["ttl"] = 1
     assert {key: outgoing[key] for key in expected} == expected
     assert outgoing["target"] == ["webhook-phone"]
 
@@ -599,12 +589,6 @@ def test_numeric_bounds(hass: SimpleNamespace) -> None:
         hass.services.schemas["set_high_accuracy_interval"](
             {"device_id": "phone", "interval": 4}
         )
-    with pytest.raises(vol.Invalid):
-        hass.services.schemas["kiosk_set_brightness"](
-            {"device_id": "phone", "level": -1}
-        )
-    with pytest.raises(vol.Invalid):
-        hass.services.schemas["kiosk_set_volume"]({"device_id": "phone", "volume": 101})
 
 
 @pytest.mark.parametrize(
@@ -657,7 +641,7 @@ async def test_speak_payload_and_dispatch(
     )
     assert outgoing == {
         "message": "TTS",
-        "data": expected_data,
+        "data": {**expected_data, "priority": "high", "ttl": 1},
         "target": ["webhook-phone"],
     }
 
@@ -750,7 +734,7 @@ async def test_find_phone_defaults_to_immediate_ringtone_notification(
     ]
     assert hass.services.calls[0][2] == {
         "message": "command_screen_on",
-        "data": {"command": "reset"},
+        "data": {"priority": "high", "ttl": 1},
         "target": ["webhook-phone"],
     }
     ringtone = hass.services.calls[-1][2]
@@ -758,7 +742,7 @@ async def test_find_phone_defaults_to_immediate_ringtone_notification(
     assert {
         key: ringtone["data"][key] for key in ("ttl", "priority", "channel", "tag")
     } == {
-        "ttl": 0,
+        "ttl": 1,
         "priority": "high",
         "channel": "alarm_stream",
         "tag": "android_device_control_find_phone",
@@ -799,6 +783,8 @@ async def test_find_phone_tts_default_and_custom_message(
         "message": "TTS",
         "data": {
             "tts_text": message,
+            "priority": "high",
+            "ttl": 1,
             "media_stream": "alarm_stream_max",
         },
         "target": ["webhook-phone"],
@@ -850,6 +836,7 @@ async def test_find_phone_dispatches_to_each_device_independently(
         "tablet", "Pixel Tablet", "webhook-tablet", "mobile_app_pixel_tablet"
     )
     first = AndroidTarget("phone", "Pixel 9", "webhook-phone", "mobile_app_pixel_9")
+    register_routes(hass, first, second)
     monkeypatch.setattr(
         services_module, "resolve_android_targets", lambda _hass, _ids: [first, second]
     )
@@ -1000,3 +987,217 @@ async def test_find_phone_total_transport_failure_raises(
         "command_screen_on",
         "Finding phone",
     ]
+
+
+async def test_wake_only_unless_preference_explicit(hass):
+    for options, expected in (
+        ({}, None),
+        ({"keep_screen_on": True}, "keep_screen_on"),
+        ({"keep_screen_on": False}, "reset"),
+    ):
+        result = await call_action(hass, "turn_screen_on", options)
+        assert result.get("data", {}).get("command") == expected
+
+
+@pytest.mark.parametrize("duration", ["00:10:00", 600, {"minutes": 10}])
+async def test_normal_durations(hass, duration):
+    result = await call_action(hass, "set_timer", {"duration": duration})
+    assert "LENGTH:600," in result["data"]["intent_extras"]
+    for service in ("find_phone", "notify_until_acknowledged"):
+        data = {"device_id": "phone", "repeat_interval": duration}
+        if service.startswith("notify"):
+            data.update(title="Alert", message="Alarm")
+        assert (
+            hass.services.schemas[service](data)["repeat_interval"].total_seconds()
+            == 600
+        )
+
+
+def test_removed_and_unsupported_actions(hass):
+    assert not any(name.startswith("kiosk_") for name in hass.services.handlers)
+    broadcast = hass.services.schemas["send_broadcast_intent"]
+    for extra in (
+        {},
+        {"package_name": "example.app", "uri": "app://path"},
+        {"package_name": "example.app", "mime_type": "text/plain"},
+    ):
+        with pytest.raises(vol.Invalid):
+            broadcast({"device_id": "phone", "intent_action": "test", **extra})
+    for value in (False, True):
+        for service, action in (
+            ("prompt", {"actions": [{"id": value, "title": "Test"}]}),
+            ("ask_choice", {"choice_1_id": value}),
+        ):
+            with pytest.raises(vol.Invalid, match="Quote action IDs"):
+                hass.services.schemas[service](
+                    {"device_id": "phone", "title": "Test", "message": "Test", **action}
+                )
+
+
+@pytest.mark.parametrize("service", ["notify_progress", "notify_live_update"])
+async def test_stable_notifications_alert_only_once_by_default(hass, service):
+    args = {
+        "title": "File",
+        "message": "Copying",
+        "tag": "copy",
+        "current": 1,
+        "maximum": 2,
+    }
+    assert (await call_action(hass, service, args))["data"]["alert_once"] is True
+    args["alert_once"] = False
+    assert (await call_action(hass, service, args))["data"]["alert_once"] is False
+
+
+@pytest.mark.parametrize("service", ["notify", "notify_urgent", "ask_yes_no"])
+async def test_extra_notification_options(hass, service):
+    body = await call_action(
+        hass,
+        service,
+        {
+            "title": "Test",
+            "message": "Hello",
+            "tag": "tag",
+            "click_action": "/lovelace/0",
+            "color": "#000000",
+            "icon": "mdi:home",
+            "group": "test",
+            "persistent": True,
+            "countdown": "00:10:00",
+            "data": {"visibility": "private", "color": "red"},
+        },
+    )
+    data = body["data"]
+    assert (
+        data.items()
+        >= {
+            "clickAction": "/lovelace/0",
+            "notification_icon": "mdi:home",
+            "group": "test",
+            "persistent": True,
+            "chronometer": True,
+            "when": 600,
+            "when_relative": True,
+            "visibility": "private",
+            "color": "#000000",
+        }.items()
+    )
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"importance": "low"},
+        {"importance": "min", "channel": "General"},
+        {"data": {"importance": "low"}},
+        {"persistent": True},
+        {"when": 100, "countdown": "00:10:00"},
+        {"chronometer": True},
+        {"data": {"actions": []}},
+        {"data": {"titleLocKey": "abc"}},
+        {"data": {"confirmation": True}},
+        {"data": {"android_device_control_session_id": "xyz"}},
+        {"data": {"action_1_key": "a"}},
+        {"data": {"tag": "other"}},
+        {"data": {"webhook_id": "other"}},
+    ],
+)
+async def test_reserved_and_unsafe_presentation_fields(hass, fields):
+    with pytest.raises(HomeAssistantError):
+        await call_action(hass, "notify", {"message": "Test", **fields})
+    assert not hass.services.calls
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {},
+        {"percentage": 101},
+        {"percentage": True},
+        {"percentage": -1},
+        {"percentage": 10.2},
+        {"percentage": 50, "level": 4},
+    ],
+)
+async def test_set_volume_requires_exactly_one_valid_unit(hass, fields):
+    with pytest.raises(vol.Invalid):
+        hass.services.schemas["set_volume"](
+            {"stream": "call", "device_id": "phone", **fields}
+        )
+
+
+@pytest.mark.parametrize(
+    ("level", "low", "high"),
+    [
+        ("unavailable", 0, 10),
+        ("unknown", 0, 10),
+        ("1", 0, None),
+        ("1", True, 4),
+        ("1", 1, 1),
+        ("0", 1, 4),
+        ("11", 0, 10),
+        ("1", 1, "inf"),
+        ("2", 1, 4.5),
+    ],
+)
+def test_malformed_volume_sensor_data_cannot_guess_bounds(level, low, high):
+    assert (
+        audio.read_volume(State("sensor.audio", level, {"min": low, "max": high}))
+        is None
+    )
+
+
+async def test_missing_volume_sensor_explains_absolute_alternative(hass, monkeypatch):
+    monkeypatch.setattr(
+        audio.er,
+        "async_get",
+        lambda _hass: SimpleNamespace(async_get_entity_id=lambda *_: None),
+    )
+    with pytest.raises(ServiceValidationError) as err:
+        await call_action(hass, "set_volume", {"stream": "media", "percentage": 50})
+    assert err.value.translation_key == "volume_sensor_unavailable"
+    assert not hass.services.calls
+
+
+@pytest.mark.parametrize(
+    ("service", "extra"),
+    [
+        ("notify", {}),
+        ("notify_urgent", {}),
+        ("notify_image", {"image": "/local/photo.png"}),
+        ("notify_progress", {"tag": "build", "indeterminate": True}),
+        ("notify_live_update", {"tag": "build"}),
+        ("prompt", {"actions": [{"id": "ok", "title": "OK"}]}),
+        ("ask_yes_no", {}),
+        ("ask_text", {}),
+        ("ask_choice", {"choices": [{"id": "ok", "title": "OK"}]}),
+        ("ask_and_wait", {}),
+        ("notify_until_acknowledged", {}),
+    ],
+)
+def test_display_actions_reject_only_exact_command_messages(hass, service, extra):
+    schema = hass.services.schemas[service]
+    fields = {"device_id": "phone", "title": "Status", **extra}
+    for message in (
+        "  command_screen_on  ",
+        "request_location_update",
+        "TTS",
+        "command_stop_tts",
+        "command_update_sensors",
+    ):
+        with pytest.raises(vol.Invalid, match="reserved Companion command"):
+            schema({**fields, "message": message})
+    for message in (
+        "command_screen_on failed",
+        "Status: remove_channel",
+        "tts",
+        "command_failed",
+    ):
+        assert schema({**fields, "message": message})["message"] == message
+
+
+async def test_intentional_commands_and_spoken_text_still_work(hass):
+    result = await call_action(hass, "send_command", {"command": "command_screen_on"})
+    assert result["message"] == "command_screen_on"
+    result = await call_action(hass, "speak", {"message": "clear_notification"})
+    assert result["message"] == "TTS"
+    assert result["data"]["tts_text"] == "clear_notification"
