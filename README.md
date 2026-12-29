@@ -351,7 +351,9 @@ sequence:
           message: "Accepted on device {{ answer.device_id }}"
 ```
 
-`ask_and_wait` requires a response variable. Choose `answer_type: yes_no` (default), `text` or `choice`. For `choice`, provide one to three `choices` with `id` and `title`. Answers include `status: answered`, `action_id`, `device_id`, `session_id`, `group_id`, `tag` and, for text, `response_text`. A wait defaults to one minute and is limited to one hour. A timeout returns `status: timeout`. An integration unload can return `status: cancelled`. Waiting scripts do not survive a Home Assistant restart.
+`ask_and_wait` requires a response variable. Choose `answer_type: yes_no` (default), `text` or `choice`. For `choice`, provide one to three `choices` with `id` and `title`. Answers include `status: answered`, `action_id`, `device_id`, `session_id`, `group_id`, `tag` and, for text, `response_text`. A wait defaults to one minute and is limited to one hour. A timeout returns `status: timeout`. With nobody home a home-only question returns `status: no_recipients` immediately. An integration unload can return `status: cancelled`. Waiting scripts do not survive a Home Assistant restart.
+
+Use `channel`, `importance` and appearance options just as for other questions. A waiting question requests delivery confirmation by default. On timeout, `answer.received` is true if at least one Companion receipt arrived. Check `answer.devices` for each device's `received` and `latency_ms`. A missing receipt is inconclusive. A receipt says nothing about whether anyone read the message. Disable receipts with `confirm_delivery: false` to get `null` for the receipt status.
 
 To send a question without blocking a script, use `ask_yes_no`, `ask_choice`, `ask_text` or `prompt`. Turn on `first_response_wins` to accept one reply and request cleanup on every selected device. Otherwise, each target can respond independently. Keep YAML IDs such as `"yes"` and `"no"` quoted.
 

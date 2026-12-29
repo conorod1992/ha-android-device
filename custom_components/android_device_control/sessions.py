@@ -25,6 +25,7 @@ class ResponseGroup:
     group_id: str = field(default_factory=lambda: uuid4().hex)
     winner: str | None = None
     transient: bool = False
+    deliveries: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def claim(self, session_id: str) -> bool:
         """Accept exactly one answer, even with multiple concurrent targets."""
@@ -86,6 +87,8 @@ class ConfirmationSession:
     target: AndroidTarget
     tag: str | None
     created_at: float
+    question: ResponseGroup | None = None
+    started: float = 0
 
 
 @dataclass(frozen=True, slots=True)

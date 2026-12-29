@@ -544,6 +544,28 @@ async def _async_ask_and_wait(hass: HomeAssistant, call: ServiceCall) -> dict[st
             partial(_async_prompt, hass, call, group=group, selected=selected),
             timeout,
         )
+        if result["status"] == "timeout":
+            # A missing receipt is not evidence that the phone was offline.
+            devices = [
+                dict(
+                    group.deliveries.get(
+                        key,
+                        {
+                            "device_id": key,
+                            "session_id": None,
+                            "received": None,
+                            "latency_ms": None,
+                        },
+                    )
+                )
+                for key in selected
+            ]
+            result["devices"] = devices
+            result["received"] = (
+                any(item["received"] for item in devices)
+                if call.data["confirm_delivery"]
+                else None
+            )
         return {"group_id": group.group_id, **result}
     finally:
         manager.cancel_question(group)
@@ -1042,6 +1064,11 @@ def _register_notification_services(hass: HomeAssistant) -> None:
         partial(_async_ask_and_wait, hass),
         schema=_recipient_schema(
             {
+                **{
+                    key: validator
+                    for key, validator in presentation_fields.items()
+                    if key.schema not in {"timeout", "confirm_delivery"}
+                },
                 vol.Required("title"): _non_empty,
                 vol.Required("message"): _notification_message,
                 vol.Optional("tag"): _non_empty,
@@ -1054,8 +1081,7 @@ def _register_notification_services(hass: HomeAssistant) -> None:
                 vol.Optional("reply_label", default="Reply"): _action_label,
                 vol.Optional("timeout", default=60): _wait_duration,
                 vol.Optional("require_unlock", default=False): cv.boolean,
-                vol.Optional("confirm_delivery", default=False): cv.boolean,
-                vol.Optional("show_in_android_auto", default=False): cv.boolean,
+                vol.Optional("confirm_delivery", default=True): cv.boolean,
             }
         ),
         supports_response=SupportsResponse.ONLY,

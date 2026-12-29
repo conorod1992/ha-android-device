@@ -9,9 +9,12 @@ from homeassistant.core import ServiceCall, State
 from homeassistant.exceptions import ServiceValidationError
 
 from custom_components.android_device_control import recipients, services
-from custom_components.android_device_control.const import DATA_NOTIFICATION_MANAGER, DOMAIN
-from custom_components.android_device_control.notifications import NotificationManager
+from custom_components.android_device_control.const import (
+    DATA_NOTIFICATION_MANAGER,
+    DOMAIN,
+)
 from custom_components.android_device_control.device import AndroidTarget
+from custom_components.android_device_control.notifications import NotificationManager
 
 from .mobile_app import register_routes
 from .test_notifications import FakeStore
@@ -233,24 +236,33 @@ async def test_old_id_cannot_stop_explicit_same_tag_replacement(household):
     assert [item["group_id"] for item in listing["alerts"]] == [new["group_id"]]
     assert len(household.services.calls) == 2
 
+
 @pytest.mark.parametrize("resume", [False, True])
-async def test_stop_matches_snapshot_after_reload_without_persisting_person(household, resume):
+async def test_stop_matches_snapshot_after_reload_without_persisting_person(
+    household, resume
+):
     manager = household.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
     store = manager._store = FakeStore()
-    selection = {"person_entity_id":"person.alice","home_only":True}
-    initial = await invoke(household,"notify_until_acknowledged",
-        title="T",message="M", resume_after_restart=resume, **selection)
+    selection = {"person_entity_id": "person.alice", "home_only": True}
+    initial = await invoke(
+        household,
+        "notify_until_acknowledged",
+        title="T",
+        message="M",
+        resume_after_restart=resume,
+        **selection,
+    )
     await manager.async_shutdown()
     assert "person.alice" not in str(store.data)
     household.states.is_state = lambda *_: False
     household.bus.async_fire = lambda *_args, **_kwargs: None
     household.data[DOMAIN][DATA_NOTIFICATION_MANAGER] = NotificationManager(
-        household, manager._send,store
+        household, manager._send, store
     )
-    listing = await invoke(household,"list_active_alerts")
+    listing = await invoke(household, "list_active_alerts")
     assert listing["count"] == 1
     assert listing["alerts"][0]["status"] == ("repeating" if resume else "retained")
-    stopped = await invoke(household,"stop_notify_until_acknowledged",**selection)
+    stopped = await invoke(household, "stop_notify_until_acknowledged", **selection)
     assert stopped["devices"][0]["session_id"] == initial["devices"][0]["session_id"]
     assert household.services.calls[-1][2]["message"] == "clear_notification"
-    assert not (await invoke(household,"list_active_alerts"))["alerts"]
+    assert not (await invoke(household, "list_active_alerts"))["alerts"]

@@ -1283,6 +1283,7 @@ ask_and_wait:
       default: {minutes: 1}
       selector: {duration: {enable_day: false}}
     require_unlock: *require_unlock_field
+    appearance: *notification_appearance
     delivery_options:
       collapsed: true
       fields:
@@ -1291,4 +1292,7 @@ ask_and_wait:
         no_label: {default: "No", selector: {text: {}}}
         reply_label: {default: Reply, selector: {text: {}}}
         show_in_android_auto: *android_auto_field
-        confirm_delivery: *confirm_delivery_field
+        confirm_delivery: {default: true, selector: {boolean: {}}}
+        channel: {selector: {text: {}}}
+        importance: {selector: {select: {options: [min, low, default, high, max]}}}
+        sticky: {default: false, selector: {boolean: {}}}

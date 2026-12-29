@@ -776,3 +776,70 @@ async def test_plain_text_does_not_dispatch_commands(server, service, message):
     manager = hass.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
     assert not manager.acknowledgements
     assert not manager.prompts
+
+
+@pytest.mark.parametrize("confirm", [True, False])
+async def test_question_timeout_reports_only_its_own_receipts(
+    server, tmp_path, monkeypatch, confirm
+):
+    hass, calls = server
+    tablet = AndroidTarget("tablet", "Tablet", "webhook-tablet", "mobile_app_tablet")
+    register_routes(hass, tablet)
+    monkeypatch.setattr(
+        services_module, "resolve_android_targets", lambda *_: [PHONE, tablet]
+    )
+    await async_setup_entry(hass, entry())
+    manager = hass.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
+    await manager._async_ensure_loaded()
+
+    async def echo(call):
+        if call.data["message"] == "clear_notification":
+            return
+        calls.append(call)
+        data = call.data["data"]
+        if not confirm:
+            return
+        hass.bus.async_fire(
+            EVENT_MOBILE_APP_NOTIFICATION_RECEIVED,
+            {"titleLocKey": data["titleLocKey"], "webhook_id": PHONE.webhook_id},
+        )
+        await asyncio.sleep(0)
+
+    for target in (PHONE, tablet):
+        hass.services.async_register("notify", target.notify_service, echo)
+    result = await hass.services.async_call(
+        DOMAIN,
+        "ask_and_wait",
+        {
+            "device_id": ["phone", "tablet"],
+            "title": "Choose",
+            "message": "Ready?",
+            "timeout": 0.3,
+            "channel": "Parcel",
+            "importance": "low",
+            "color": "#00ff00",
+            **({} if confirm else {"confirm_delivery": False}),
+        },
+        blocking=True,
+        return_response=True,
+    )
+    await asyncio.gather(*manager._requests, return_exceptions=True)
+    assert result["status"] == "timeout"
+    assert result["received"] is (True if confirm else None)
+    first, second = result["devices"]
+    assert first["received"] is (True if confirm else None)
+    assert second["received"] is (False if confirm else None)
+    assert second["latency_ms"] is None
+    if confirm:
+        assert first["latency_ms"] >= 0
+    assert not manager.confirmations
+    saved = (tmp_path / ".storage" / STORE_KEY).read_text(encoding="utf-8")
+    assert len(calls) == 2
+    for call in calls:
+        data = call.data["data"]
+        assert data["channel"] == "Parcel"
+        assert data["importance"] == "low"
+        assert data["color"] == "#00ff00"
+        assert data.get("confirmation", False) is confirm
+        if confirm:
+            assert data["titleLocKey"].removeprefix("adc:") not in saved

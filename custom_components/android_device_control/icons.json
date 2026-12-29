@@ -72,7 +72,7 @@
     "turn_screen_on": "mdi:cellphone-screenshot",
     "update_sensors": "mdi:sync",
     "test_phone": {"service": "mdi:timer-check-outline", "sections": {"recipients": "mdi:account-group"}},
-    "ask_and_wait": {"service": "mdi:message-question-outline", "sections": {"delivery_options": "mdi:tune", "recipients": "mdi:account-group"}}
+    "ask_and_wait": {"service": "mdi:message-question-outline", "sections": {"appearance": "mdi:palette-outline", "delivery_options": "mdi:tune", "recipients": "mdi:account-group"}}
   },
   "triggers": {
     "notification_action": {

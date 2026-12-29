@@ -176,6 +176,9 @@ class NotificationManager:
 
     def cancel_question(self, group: ResponseGroup) -> None:
         """Invalidate replies before scheduling best-effort network cleanup."""
+        for session_id, item in tuple(self.confirmations.items()):
+            if item.question is group:
+                self.confirmations.pop(session_id, None)
         if group.claim("cancelled") and not self._closing:
             self._background(self.async_end_question(group))
 
@@ -435,6 +438,7 @@ class NotificationManager:
                         confirmation_to_dict(item)
                         for item in self.confirmations.values()
                         if item.session_id not in self._waiters
+                        and item.question is None
                     ],
                     "acknowledgements": self._saved_alerts(),
                 }
@@ -498,9 +502,18 @@ class NotificationManager:
         if show_in_android_auto:
             notification_data["car_ui"] = True
         try:
+            waiting = group if group and group.transient else None
+            if waiting:
+                waiting.deliveries[target.device_id] = {
+                    "device_id": target.device_id,
+                    "device_name": target.device_name,
+                    "session_id": session_id,
+                    "received": False if confirm_delivery else None,
+                    "latency_ms": None,
+                }
             if confirm_delivery:
                 notification_data.update(receipt_fields(session_id))
-                self._add_confirmation(session_id, target, tag)
+                self._add_confirmation(session_id, target, tag, question=waiting)
             ensure_running(self._closing)
             await self.async_send_notification(
                 target,
@@ -623,10 +636,17 @@ class NotificationManager:
         return session
 
     def _add_confirmation(
-        self, session_id: str, target: AndroidTarget, tag: str | None
+        self,
+        session_id: str,
+        target: AndroidTarget,
+        tag: str | None,
+        *,
+        question: ResponseGroup | None = None,
     ) -> ConfirmationSession:
         """Add one bounded canonical-target correlation."""
-        session = ConfirmationSession(session_id, target, tag, time.time())
+        session = ConfirmationSession(
+            session_id, target, tag, time.time(), question, time.monotonic()
+        )
         self.confirmations[session_id] = session
         while len(self.confirmations) > MAX_CONFIRMATION_SESSIONS:
             self.confirmations.popitem(last=False)
@@ -1060,10 +1080,16 @@ class NotificationManager:
         if session.created_at < time.time() - SESSION_TTL:
             await self._async_save()
             return
-        self._resolve_waiter(
-            session_id, {"status": "received", "received_at": time.monotonic()}
-        )
-        await self._async_save()
+        received_at = time.monotonic()
+        if session.question:
+            session.question.deliveries[session.target.device_id].update(
+                received=True, latency_ms=round((received_at - session.started) * 1000)
+            )
+        else:
+            self._resolve_waiter(
+                session_id, {"status": "received", "received_at": received_at}
+            )
+            await self._async_save()
         self.hass.bus.async_fire(
             EVENT_NOTIFICATION_RECEIVED,
             {

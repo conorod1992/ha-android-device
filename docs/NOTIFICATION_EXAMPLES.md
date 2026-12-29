@@ -15,6 +15,8 @@ sequence:
       home_only: true
       title: Collection
       message: When should I collect the parcel?
+      channel: Parcel questions
+      importance: high
       answer_type: choice
       choices:
         - id: today
@@ -31,6 +33,9 @@ sequence:
           {{ answer.device_id }} chose {{ answer.action_id }}.
         {% elif answer.status == 'timeout' %}
           No answer within two minutes.
+          {{ 'Companion confirmed delivery.' if answer.received else 'No receipt arrived.' }}
+        {% elif answer.status == 'no_recipients' %}
+          Nobody is home.
         {% else %}
           The question was cancelled.
         {% endif %}
