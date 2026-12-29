@@ -465,7 +465,19 @@ send_broadcast_intent:
 
 clear_notification:
   fields:
-    device_id: *device_field
+    device_id: &recipient_device
+      selector:
+        device: {integration: mobile_app, multiple: true}
+    recipients: &recipient_options
+      collapsed: true
+      fields:
+        person_entity_id:
+          selector:
+            entity: {domain: person, multiple: true}
+        area_id:
+          selector:
+            area: {multiple: true}
+        home_only: {default: false, selector: {boolean: {}}}
     tag:
       required: true
       selector:
@@ -496,7 +508,8 @@ send_command:
 
 notify:
   fields:
-    device_id: *device_field
+    device_id: *recipient_device
+    recipients: *recipient_options
     title:
       selector:
         text:
@@ -554,7 +567,8 @@ notify:
 
 notify_urgent:
   fields:
-    device_id: *device_field
+    device_id: *recipient_device
+    recipients: *recipient_options
     title:
       selector:
         text:
@@ -595,7 +609,8 @@ notify_urgent:
 
 prompt: &prompt_action
   fields:
-    device_id: *device_field
+    device_id: *recipient_device
+    recipients: *recipient_options
     title:
       required: true
       selector:
@@ -633,7 +648,8 @@ prompt: &prompt_action
 
 ask_yes_no:
   fields:
-    device_id: *device_field
+    device_id: *recipient_device
+    recipients: *recipient_options
     title:
       required: true
       selector:
@@ -669,7 +685,8 @@ ask_yes_no:
 
 ask_choice:
   fields:
-    device_id: *device_field
+    device_id: *recipient_device
+    recipients: *recipient_options
     title:
       required: true
       selector:
@@ -714,7 +731,8 @@ ask_choice:
 
 ask_text:
   fields:
-    device_id: *device_field
+    device_id: *recipient_device
+    recipients: *recipient_options
     title: {required: true, selector: {text: {}}}
     message: {required: true, selector: {text: {multiline: true}}}
     reply_label: {default: Reply, selector: {text: {}}}
@@ -735,7 +753,8 @@ ask_text:
 
 notify_progress:
   fields: &progress_fields
-    device_id: *device_field
+    device_id: *recipient_device
+    recipients: *recipient_options
     title: {selector: {text: {}}}
     message: {required: true, selector: {text: {multiline: true}}}
     tag: {required: true, selector: {text: {}}}
@@ -771,7 +790,8 @@ notify_progress:
 
 notify_image:
   fields:
-    device_id: *device_field
+    device_id: *recipient_device
+    recipients: *recipient_options
     title: {selector: {text: {}}}
     message: {required: true, selector: {text: {multiline: true}}}
     image: {required: true, selector: {text: {}}}
@@ -789,7 +809,8 @@ notify_image:
 
 notify_live_update:
   fields:
-    device_id: *device_field
+    device_id: *recipient_device
+    recipients: *recipient_options
     title: {required: true, selector: {text: {}}}
     message: {required: true, selector: {text: {multiline: true}}}
     tag: {required: true, selector: {text: {}}}
@@ -809,7 +830,8 @@ notify_live_update:
 
 notify_until_acknowledged:
   fields:
-    device_id: *device_field
+    device_id: *recipient_device
+    recipients: *recipient_options
     title:
       required: true
       selector:
@@ -854,7 +876,8 @@ notify_until_acknowledged:
 
 stop_notify_until_acknowledged:
   fields:
-    device_id: *device_field
+    device_id: *recipient_device
+    recipients: *recipient_options
     tag:
       default: android_device_control_acknowledgement
       selector:
@@ -1217,14 +1240,16 @@ check_device:
 
 test_phone:
   fields:
-    device_id: *device_field
+    device_id: *recipient_device
+    recipients: *recipient_options
     timeout:
       default: {seconds: 20}
       selector: {duration: {enable_day: false}}
 
 ask_and_wait:
   fields:
-    device_id: *device_field
+    device_id: *recipient_device
+    recipients: *recipient_options
     title: {required: true, selector: {text: {}}}
     message: {required: true, selector: {text: {multiline: true}}}
     answer_type:

@@ -92,6 +92,7 @@ from .notifications import (
     async_remove_notification_manager,
     get_notification_manager,
 )
+from .recipients import notification_recipients
 from .runtime import DISPATCH_CONTEXT
 from .sessions import ResponseGroup
 
@@ -118,6 +119,24 @@ BASE = {vol.Required(ATTR_DEVICE_ID): _device_ids}
 
 def _schema(fields: dict[Any, Any] | None = None) -> vol.Schema:
     return vol.Schema(BASE | (fields or {}), extra=vol.PREVENT_EXTRA)
+
+
+def _recipient_schema(fields: dict[Any, Any]) -> vol.Schema:
+    """Only notifications can expand a selection beyond explicit devices."""
+    return vol.Schema(
+        {
+            vol.Optional(ATTR_DEVICE_ID): _device_ids,
+            vol.Optional("person_entity_id"): vol.All(
+                cv.entities_domain("person"), vol.Length(min=1)
+            ),
+            vol.Optional("area_id"): vol.All(
+                cv.ensure_list, [_non_empty], vol.Length(min=1)
+            ),
+            vol.Optional("home_only", default=False): cv.boolean,
+            **fields,
+        },
+        extra=vol.PREVENT_EXTRA,
+    )
 
 
 def _non_empty(value: Any) -> str:
@@ -432,7 +451,7 @@ async def _async_notification(hass: HomeAssistant, call: ServiceCall) -> dict[st
     """Send a curated normal or urgent notification."""
     data = dict(call.data)
     targets, resolution_failures = _resolve_targets_independently(
-        hass, data.pop(ATTR_DEVICE_ID)
+        hass, notification_recipients(hass, data)
     )
     builders = {
         SERVICE_NOTIFY_PROGRESS: progress_notification_payload,
@@ -484,7 +503,9 @@ async def _async_notification(hass: HomeAssistant, call: ServiceCall) -> dict[st
 
 async def _async_test_phone(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any]:
     """Run receipt diagnostics independently on each device."""
-    targets, devices = _resolve_targets_independently(hass, call.data[ATTR_DEVICE_ID])
+    targets, devices = _resolve_targets_independently(
+        hass, notification_recipients(hass, dict(call.data))
+    )
     manager = get_notification_manager(hass, partial(_async_send, hass))
     results = await asyncio.gather(
         *(
@@ -549,7 +570,9 @@ async def _async_prompt(
 ) -> dict[str, Any]:
     """Dispatch independently, optionally sharing a single response group."""
     data = dict(call.data)
-    targets, devices = _resolve_targets_independently(hass, data.pop(ATTR_DEVICE_ID))
+    targets, devices = _resolve_targets_independently(
+        hass, notification_recipients(hass, data)
+    )
     service = call.service
     if service == SERVICE_ASK_AND_WAIT:
         service = {
@@ -614,7 +637,9 @@ async def _async_notify_until_acknowledged(
 ) -> dict[str, Any]:
     """Start one bounded managed session per selected Android device."""
     data = dict(call.data)
-    targets, devices = _resolve_targets_independently(hass, data.pop(ATTR_DEVICE_ID))
+    targets, devices = _resolve_targets_independently(
+        hass, notification_recipients(hass, data)
+    )
     if data["max_attempts"] == MIN_ACK_ATTEMPTS and (
         data.get("escalation_channel") or data["escalation_speech"]
     ):
@@ -666,7 +691,7 @@ async def _async_stop_notify_until_acknowledged(
     """Stop selected managed sessions with restart-safe tag clearing."""
     data = dict(call.data)
     targets, resolution_failures = _resolve_targets_independently(
-        hass, data.pop(ATTR_DEVICE_ID)
+        hass, notification_recipients(hass, data)
     )
     manager = get_notification_manager(hass, partial(_async_send, hass))
     stopped = await asyncio.gather(
@@ -691,7 +716,11 @@ async def _async_handle(
 ) -> None:
     """Validate all devices, build once, and dispatch independently."""
     data = dict(call.data)
-    device_ids = data.pop(ATTR_DEVICE_ID)
+    device_ids = (
+        notification_recipients(hass, data)
+        if call.service == SERVICE_CLEAR_NOTIFICATION
+        else data.pop(ATTR_DEVICE_ID)
+    )
     targets, resolution_failures = _resolve_targets_independently(hass, device_ids)
     try:
         notify_payload = builder(data)
@@ -888,7 +917,7 @@ def _register_notification_services(hass: HomeAssistant) -> None:
         hass,
         SERVICE_NOTIFY,
         partial(_async_notification, hass),
-        schema=_schema(common_fields),
+        schema=_recipient_schema(common_fields),
         supports_response=SupportsResponse.OPTIONAL,
     )
     urgent_fields = appearance | {
@@ -902,21 +931,21 @@ def _register_notification_services(hass: HomeAssistant) -> None:
         hass,
         SERVICE_NOTIFY_URGENT,
         partial(_async_notification, hass),
-        schema=_schema(urgent_fields),
+        schema=_recipient_schema(urgent_fields),
         supports_response=SupportsResponse.OPTIONAL,
     )
     _register_action(
         hass,
         SERVICE_TEST_PHONE,
         partial(_async_test_phone, hass),
-        schema=_schema({vol.Optional("timeout", default=20): _wait_duration}),
+        schema=_recipient_schema({vol.Optional("timeout", default=20): _wait_duration}),
         supports_response=SupportsResponse.ONLY,
     )
     _register_action(
         hass,
         SERVICE_ASK_AND_WAIT,
         partial(_async_ask_and_wait, hass),
-        schema=_schema(
+        schema=_recipient_schema(
             {
                 vol.Required("title"): _non_empty,
                 vol.Required("message"): _non_empty,
@@ -977,7 +1006,7 @@ def _register_notification_services(hass: HomeAssistant) -> None:
             hass,
             name,
             partial(_async_prompt, hass),
-            schema=_schema(prompt_base | extra),
+            schema=_recipient_schema(prompt_base | extra),
             supports_response=SupportsResponse.OPTIONAL,
         )
     progress_fields = presentation_fields | {
@@ -1011,14 +1040,14 @@ def _register_notification_services(hass: HomeAssistant) -> None:
             hass,
             name,
             partial(_async_notification, hass),
-            schema=_schema(fields),
+            schema=_recipient_schema(fields),
             supports_response=SupportsResponse.OPTIONAL,
         )
     _register_action(
         hass,
         SERVICE_NOTIFY_UNTIL_ACKNOWLEDGED,
         partial(_async_notify_until_acknowledged, hass),
-        schema=_schema(
+        schema=_recipient_schema(
             {
                 vol.Required("title"): _non_empty,
                 vol.Required("message"): _non_empty,
@@ -1050,7 +1079,7 @@ def _register_notification_services(hass: HomeAssistant) -> None:
         hass,
         SERVICE_STOP_NOTIFY_UNTIL_ACKNOWLEDGED,
         partial(_async_stop_notify_until_acknowledged, hass),
-        schema=_schema(
+        schema=_recipient_schema(
             {vol.Optional("tag", default=DEFAULT_ACK_NOTIFICATION_TAG): _non_empty}
         ),
         supports_response=SupportsResponse.OPTIONAL,
@@ -1416,7 +1445,7 @@ def async_register_services(
     _register(
         hass,
         SERVICE_CLEAR_NOTIFICATION,
-        _schema({vol.Required("tag"): _non_empty}),
+        _recipient_schema({vol.Required("tag"): _non_empty}),
         lambda data: payload("clear_notification", {"tag": data["tag"]}),
     )
     _register(
