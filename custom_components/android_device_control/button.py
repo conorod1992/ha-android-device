@@ -18,8 +18,7 @@ async def async_setup_entry(
 ) -> None:
     """Add controls only for devices selected in options."""
     async_add_entities(
-        FindPhoneButton(device_id, name)
-        for device_id, name in selected_devices(hass, entry)
+        FindPhoneButton(device) for device in selected_devices(hass, entry)
     )
 
 

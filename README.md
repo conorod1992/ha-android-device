@@ -159,7 +159,7 @@ The card follows Home Assistant’s light or dark theme. The indicator tracks th
 
 ### Optional dashboard controls
 
-In **Settings → Devices & services → Android Device Control**, open **Configure** and select the Android phones or tablets you want to control. Each selection adds a Find Phone button, a ringer mode selector and a media volume slider. Add these entities to a dashboard like any other entity.
+In **Settings → Devices & services → Android Device Control**, open **Configure** and select the Android phones or tablets you want to control. Each selection adds a Find Phone button, a ringer mode selector and a media volume slider. They appear on the existing Mobile App device page, follow its area and can be added to any dashboard. If a device is re-enabled or receives a push registration later, the controls recheck availability automatically. A local retry runs once a minute for missing routes and sends nothing to the phone.
 
 Enable the **Ringer mode** and **Volume level (music)** sensors in Companion to use the audio controls. Controls show the phone’s reported state and are unavailable without a valid sensor reading. Changing the selection updates only the controls. Removing a selection leaves the original Mobile App device and sensors in place.
 

@@ -31,9 +31,14 @@ async def test_card_installs_once_and_reloads_without_duplicate_routes(monkeypat
     )
     cleanup = []
     entry = SimpleNamespace(async_on_unload=cleanup.append)
-    for _ in range(2):
+    for version in ("3.0.0", "3.1.0"):
+        monkeypatch.setattr(
+            card,
+            "async_get_integration",
+            AsyncMock(return_value=SimpleNamespace(version=version)),
+        )
         await card.async_setup_card(hass, entry)
-        assert advertised == {card.CARD_PATH}
+        assert advertised == {f"{card.CARD_PATH}?v={version}"}
         cleanup.pop()()
         assert not advertised
     register.assert_awaited_once()

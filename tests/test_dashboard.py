@@ -10,7 +10,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import frame, issue_registry, restore_state, translation
 
-from custom_components.android_device_control import config_flow, device
+from custom_components.android_device_control import config_flow, dashboard, device
 from custom_components.android_device_control.audio import audio_entity_id
 from custom_components.android_device_control.const import (
     CONF_DASHBOARD_DEVICES,
@@ -119,14 +119,7 @@ async def test_controls_follow_registry_and_preserve_managers_when_disabled(conf
     registry = er.async_get(hass)
     manager = hass.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
     assert not er.async_entries_for_config_entry(registry, config.entry_id)
-    hass.config_entries.async_update_entry(
-        config, options={CONF_DASHBOARD_DEVICES: [phone.id]}
-    )
-    await hass.async_block_till_done()
-    controls = {
-        item.domain: item.entity_id
-        for item in er.async_entries_for_config_entry(registry, config.entry_id)
-    }
+    controls = await enable_dashboard(hass, config, phone)
     assert controls.keys() == {"number", "select", "button"}
     target = resolve_android_target(hass, phone.id)
     slider = controls["number"]
@@ -193,3 +186,105 @@ async def test_controls_follow_registry_and_preserve_managers_when_disabled(conf
     assert not er.async_entries_for_config_entry(registry, config.entry_id)
     assert hass.data[DOMAIN][DATA_NOTIFICATION_MANAGER] is manager
     assert registry.async_get(ringer.entity_id)
+    assert dr.async_get(hass).async_get(phone.id) is phone
+
+
+async def enable_dashboard(hass, config, phone):
+    hass.config_entries.async_update_entry(
+        config, options={CONF_DASHBOARD_DEVICES: [phone.id]}
+    )
+    await hass.async_block_till_done()
+    return {
+        item.domain: item.entity_id
+        for item in er.async_entries_for_config_entry(
+            er.async_get(hass), config.entry_id
+        )
+    }
+
+
+@pytest.mark.parametrize("reload_while_disabled", [True, False])
+async def test_controls_recover_after_device_reenabled(
+    configured, reload_while_disabled
+):
+    hass, config, phone, _ = configured
+    controls = await enable_dashboard(hass, config, phone)
+    button = controls["button"]
+    assert hass.states.get(button).state != "unavailable"
+    devices = dr.async_get(hass)
+    devices.async_update_device(phone.id, disabled_by=dr.DeviceEntryDisabler.USER)
+    await hass.async_block_till_done()
+    assert not hass.states.get(button) or hass.states.is_state(button, "unavailable")
+    if reload_while_disabled:
+        assert await hass.config_entries.async_reload(config.entry_id)
+        await hass.async_block_till_done()
+    devices.async_update_device(phone.id, disabled_by=None)
+    await hass.async_block_till_done()
+    assert hass.states.get(button)
+    assert not hass.states.is_state(button, "unavailable")
+    assert er.async_get(hass).async_get(button).device_id == phone.id
+
+
+async def test_controls_follow_late_notify_route_and_push_registration(configured):
+    hass, config, phone, calls = configured
+    mobile = hass.data["mobile_app"]["config_entries"]["webhook-phone"]
+    original = dict(mobile.data)
+    hass.config_entries.async_update_entry(mobile, data={**original, "app_data": {}})
+    hass.services.async_remove("notify", "mobile_app_phone")
+    controls = await enable_dashboard(hass, config, phone)
+    button = controls["button"]
+    assert hass.states.is_state(button, "unavailable")
+
+    async def notify(call):
+        calls.append(call)
+
+    hass.services.async_register("notify", "mobile_app_phone", notify)
+    await hass.async_block_till_done()
+    assert hass.states.is_state(button, "unavailable")
+    hass.config_entries.async_update_entry(mobile, data=original)
+    await hass.async_block_till_done()
+    assert not hass.states.is_state(button, "unavailable")
+    hass.services.async_remove("notify", "mobile_app_phone")
+    await hass.async_block_till_done()
+    assert hass.states.is_state(button, "unavailable")
+    hass.services.async_register("notify", "mobile_app_phone", notify)
+    await hass.async_block_till_done()
+    assert not hass.states.is_state(button, "unavailable")
+    assert not calls
+
+
+async def test_controls_attach_to_existing_device_without_claiming_it(configured):
+    hass, config, phone, _ = configured
+    controls = await enable_dashboard(hass, config, phone)
+    registry = er.async_get(hass)
+    for entity_id in controls.values():
+        assert registry.async_get(entity_id).device_id == phone.id
+        assert hass.states.get(entity_id).name.count("Pixel") == 1
+    assert dr.async_get(hass).async_get(phone.id) is phone
+    assert len(dr.async_get(hass).devices) == 1
+    assert not dr.async_entries_for_config_entry(dr.async_get(hass), config.entry_id)
+
+
+async def test_silent_route_recovery_uses_local_retry_and_unsubscribes(
+    configured, monkeypatch
+):
+    hass, config, phone, calls = configured
+    retries = []
+    ready = False
+
+    def track(_hass, fn, interval):
+        assert interval.total_seconds() == 60
+        retries.append(fn)
+        return lambda: retries.remove(fn)
+
+    monkeypatch.setattr(dashboard, "async_track_time_interval", track)
+    monkeypatch.setattr(device, "supports_push", lambda *_: ready)
+    controls = await enable_dashboard(hass, config, phone)
+    assert hass.states.is_state(controls["button"], "unavailable")
+    ready = True
+    for retry in retries:
+        retry(None)
+    assert not hass.states.is_state(controls["button"], "unavailable")
+    assert not calls
+    hass.config_entries.async_update_entry(config, options={CONF_DASHBOARD_DEVICES: []})
+    await hass.async_block_till_done()
+    assert not retries

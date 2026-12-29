@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 from homeassistant.components import frontend, websocket_api
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.loader import async_get_integration
 
 from .const import DATA_FIND_PHONE_MANAGER, DOMAIN
 from .find_phone import SIGNAL_FIND_PHONE
@@ -51,10 +53,12 @@ async def async_setup_card(hass: HomeAssistant, entry: ConfigEntry) -> None:
         )
         websocket_api.async_register_command(hass, subscribe_status)
         hass.data[REGISTERED] = True
-    frontend.add_extra_js_url(hass, CARD_PATH)
+    integration = await async_get_integration(hass, DOMAIN)
+    url = f"{CARD_PATH}?{urlencode({'v': str(integration.version)})}"
+    frontend.add_extra_js_url(hass, url)
 
     @callback
     def remove_url() -> None:
-        frontend.remove_extra_js_url(hass, CARD_PATH)
+        frontend.remove_extra_js_url(hass, url)
 
     entry.async_on_unload(remove_url)

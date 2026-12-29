@@ -226,17 +226,17 @@
   "entity": {
     "button": {
       "find_phone": {
-        "name": "Find {device_name}"
+        "name": "Find phone"
       }
     },
     "number": {
       "media_volume": {
-        "name": "{device_name} media volume"
+        "name": "Media volume"
       }
     },
     "select": {
       "ringer_mode": {
-        "name": "{device_name} ringer mode",
+        "name": "Ringer mode",
         "state": {
           "normal": "Normal",
           "vibrate": "Vibrate",
