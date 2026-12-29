@@ -5,6 +5,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.android_device_control import notifications
 from custom_components.android_device_control.const import (
@@ -174,3 +175,57 @@ async def test_bad_resume_schedule_cannot_start_tasks():
     assert not restored.acknowledgements
     assert not store.data["acknowledgements"]
     await restored.async_shutdown()
+
+
+async def test_accepted_resumable_alerts_survive_at_capacity():
+    store, recorder = FakeStore(), Recorder()
+    manager = NotificationManager(FakeHass(), recorder.send, store)
+    limit = notifications.MAX_PERSISTED_ACKNOWLEDGEMENTS
+    try:
+        for i in range(limit):
+            await manager.async_start_acknowledgement(
+                PHONE, ack_options(tag=str(i), resume_after_restart=True)
+            )
+        with pytest.raises(HomeAssistantError, match="active alerts"):
+            await manager.async_start_acknowledgement(PHONE, ack_options(tag="extra"))
+        assert len(recorder.calls) == limit
+        await manager.async_start_acknowledgement(
+            PHONE, ack_options(tag="0", resume_after_restart=True)
+        )
+        accepted = {s.session_id for s in manager.acknowledgements.values()}
+        assert len(accepted) == limit
+    finally:
+        await manager.async_shutdown()
+    restored = NotificationManager(FakeHass(), recorder.send, store)
+    try:
+        await restored._async_ensure_loaded()
+        assert {s.session_id for s in restored.acknowledgements.values()} == accepted
+    finally:
+        await restored.async_shutdown()
+
+
+async def test_startup_retries_without_another_service_call():
+    class UnavailableStore(FakeStore):
+        async def async_load(self):
+            if not self.ready:
+                self.ready = True
+                raise OSError("temporarily unavailable")
+            return await super().async_load()
+
+    store = UnavailableStore()
+    store.ready = True
+    recorder = Recorder()
+    manager = NotificationManager(FakeHass(), recorder.send, store)
+    alert = await manager.async_start_acknowledgement(
+        PHONE, ack_options(resume_after_restart=True)
+    )
+    await manager.async_shutdown()
+    store.ready = False
+    restored = NotificationManager(FakeHass(), recorder.send, store)
+    restored.async_register()
+    try:
+        await asyncio.wait_for(restored._restore_task, timeout=5)
+        assert restored.acknowledgements[alert.key].session_id == alert.session_id
+        assert len(recorder.calls) == 1
+    finally:
+        await restored.async_shutdown()

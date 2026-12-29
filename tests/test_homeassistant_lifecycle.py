@@ -10,6 +10,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.storage import Store
 
 from custom_components.android_device_control import (
     async_remove_entry,
@@ -28,10 +29,14 @@ from custom_components.android_device_control.const import (
     EVENT_NOTIFICATION_ACTION,
 )
 from custom_components.android_device_control.device import AndroidTarget
-from custom_components.android_device_control.notifications import STORE_KEY
+from custom_components.android_device_control.notifications import (
+    STORE_KEY,
+    NotificationManager,
+)
 from custom_components.android_device_control.services import async_unregister_services
 
 from .mobile_app import register_routes
+from .test_notifications import Recorder, ack_options
 
 PHONE = AndroidTarget("phone", "Pixel", "webhook-phone", "mobile_app_phone")
 
@@ -712,3 +717,40 @@ async def test_unload_drains_a_waiting_send_even_before_dispatch_returns(
     assert not manager._requests
     assert not manager.prompts
     assert not manager.confirmations
+
+
+async def test_failed_load_preserves_existing_file_and_retries(
+    server, tmp_path, monkeypatch
+):
+    hass, _ = server
+    recorder = Recorder()
+    manager = NotificationManager(hass, recorder.send)
+    alert = await manager.async_start_acknowledgement(
+        PHONE, ack_options(resume_after_restart=True)
+    )
+    await manager.async_shutdown()
+    path = tmp_path / ".storage" / STORE_KEY
+    before = path.read_bytes()
+    original = Store.async_load
+
+    async def fail_once(self):
+        if self.key == STORE_KEY:
+            monkeypatch.setattr(Store, "async_load", original)
+            raise HomeAssistantError("simulated temporary failure")
+        return await original(self)
+
+    monkeypatch.setattr(Store, "async_load", fail_once)
+    manager = NotificationManager(hass, recorder.send)
+    try:
+        with pytest.raises(
+            HomeAssistantError, match="Cannot read notification sessions"
+        ):
+            await manager.async_start_acknowledgement(PHONE, ack_options(tag="other"))
+        await manager._async_save()
+        assert path.read_bytes() == before
+        assert len(recorder.calls) == 1
+        await manager.async_start_acknowledgement(PHONE, ack_options(tag="other"))
+        assert manager.acknowledgements[alert.key].session_id == alert.session_id
+        assert len(json.loads(path.read_text())["data"]["acknowledgements"]) == 2
+    finally:
+        await manager.async_shutdown()

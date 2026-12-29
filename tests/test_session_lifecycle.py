@@ -655,3 +655,56 @@ async def test_multiple_inline_replies_are_deliberate_and_survive_reload(resourc
     assert restored.hass.bus.fired[0][1]["response_text"] == "two"
     assert len(recorder.calls) == 1
     assert question.session_id in restored.prompts
+
+
+async def test_pending_alert_reserves_capacity_until_cancelled(resources, monkeypatch):
+    monkeypatch.setattr(notify_module, "MAX_PERSISTED_ACKNOWLEDGEMENTS", 1)
+    managers, gates = resources
+    gate = Gate()
+    gates.append(gate)
+    recorder = Recorder()
+
+    async def send(target, body):
+        if target == PHONE:
+            await gate.pause()
+        await recorder.send(target, body)
+
+    manager = NotificationManager(FakeHass(), send, FakeStore())
+    managers.append(manager)
+    first = asyncio.create_task(
+        manager.async_start_acknowledgement(PHONE, ack_options())
+    )
+    await gate.wait()
+    try:
+        with pytest.raises(HomeAssistantError, match="active alerts"):
+            await manager.async_start_acknowledgement(TABLET, ack_options())
+        assert not recorder.calls
+    finally:
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+    await manager.async_start_acknowledgement(TABLET, ack_options())
+    assert len(recorder.calls) == 1
+
+
+@pytest.mark.parametrize("reload", [False, True])
+async def test_delayed_alert_stop_preserves_new_question(resources, reload):
+    managers, _ = resources
+    recorder, store = Recorder(), FakeStore()
+    hass = FakeHass()
+    manager = NotificationManager(hass, recorder.send, store)
+    managers.append(manager)
+    await manager.async_start_acknowledgement(PHONE, ack_options(tag="door"))
+    question = await _question(manager, PHONE, tag="door")
+    assert not manager.acknowledgements
+    if reload:
+        await manager.async_shutdown()
+        manager = NotificationManager(hass, recorder.send, store)
+        managers.append(manager)
+    recorder.calls.clear()
+    assert not await manager.async_stop_acknowledgement(PHONE, "door")
+    assert not recorder.calls
+    await manager._async_handle_action(_reply(question))
+    assert hass.bus.fired[-1][1]["session_id"] == question.session_id
+    assert not await manager.async_stop_acknowledgement(TABLET, "door")
+    assert recorder.calls[-1][0] == TABLET
+    assert recorder.calls[-1][1]["message"] == "clear_notification"

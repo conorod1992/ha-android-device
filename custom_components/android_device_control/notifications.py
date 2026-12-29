@@ -65,6 +65,11 @@ STORE_VERSION = 1
 STORE_KEY = f"{DOMAIN}.notification_sessions"
 SESSION_TTL = 24 * 60 * 60
 REPLY_CLEAR_DELAY = 0.75
+MAX_RESTORE_DELAY = 300
+
+
+class _SessionLoadError(HomeAssistantError):
+    """The existing store must remain untouched until it can be read."""
 
 
 def _action_payloads(
@@ -206,7 +211,7 @@ class NotificationManager:
         if self._store is not None:
             self._restore_task = async_create_background_task(
                 self.hass,
-                self._async_ensure_loaded(),
+                self._async_restore_sessions(),
                 f"{DOMAIN} restore notification sessions",
             )
 
@@ -219,6 +224,23 @@ class NotificationManager:
                 self._fire_expired(stale, "restart")
         self._interrupted.clear()
 
+    async def _async_restore_sessions(self) -> None:
+        """Retry startup reads without blocking HA or waiting for another action."""
+        delay = 1
+        while not self._closing:
+            try:
+                await self._async_ensure_loaded()
+            except _SessionLoadError:
+                if delay == 1:
+                    _LOGGER.warning(
+                        "Cannot read notification sessions. Retrying in background",
+                        exc_info=True,
+                    )
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, MAX_RESTORE_DELAY)
+            else:
+                return
+
     async def _async_ensure_loaded(self) -> None:
         """Restore bounded metadata once and reconcile managed notifications."""
         ensure_running(self._closing)
@@ -228,15 +250,16 @@ class NotificationManager:
             ensure_running(self._closing)
             if self._loaded:
                 return
-            raw: dict[str, Any] | None = None
             try:
                 raw = (
                     await self._store.async_load() if self._store is not None else None
                 )
-            except Exception:  # noqa: BLE001 - storage must not block startup
-                _LOGGER.warning(
-                    "Could not load notification session metadata", exc_info=True
-                )
+            except Exception as err:
+                # A failed read is not an empty store. Leave _loaded false so
+                # saves stay disabled and the next caller retries under the lock.
+                raise _SessionLoadError(
+                    "Cannot read notification sessions. Try again later."
+                ) from err
             ensure_running(self._closing)
             if isinstance(raw, dict):
                 self._restore(raw)
@@ -548,6 +571,17 @@ class NotificationManager:
             if options.group and options.group.winner:
                 raise HomeAssistantError("Alert already acknowledged")
             old = self.acknowledgements.get(key)
+            # Other tags can be awaiting their first dispatch. Reserve their
+            # slots too, counting replacements of active tags only once.
+            if old is None:
+                occupied = self.acknowledgements.keys() | {
+                    pending.key for pending in self._pending_acknowledgements.values()
+                }
+                if len(occupied) >= MAX_PERSISTED_ACKNOWLEDGEMENTS:
+                    raise HomeAssistantError(
+                        f"Limit of {MAX_PERSISTED_ACKNOWLEDGEMENTS} active alerts "
+                        "reached. Stop an existing alert before starting another."
+                    )
             session = AcknowledgementSession(
                 target=target,
                 session_id=uuid4().hex,
@@ -594,7 +628,7 @@ class NotificationManager:
         return changed
 
     async def async_stop_acknowledgement(self, target: AndroidTarget, tag: str) -> bool:
-        """Stop a known session and always request best-effort tag clearing."""
+        """Stop an alert without clearing a question that now owns its tag."""
         await self._async_ensure_loaded()
         async with self._ack_locks.get((target.device_id, tag)):
             ensure_running(self._closing)
@@ -603,6 +637,11 @@ class NotificationManager:
                 return await self._async_stop_acknowledgement_locked(
                     session, clear=True
                 )
+            if any(
+                item.target.device_id == target.device_id and item.display_tag == tag
+                for item in self.prompts.values()
+            ):
+                return False
             if self._forget_late_actions((target.device_id, tag)):
                 await self._async_save()
             await self._clear(target, tag)

@@ -493,7 +493,9 @@ data:
   max_attempts: 5
 ```
 
-Use `stop_notify_until_acknowledged` to stop repeats and request a clear.
+Use `stop_notify_until_acknowledged` to stop repeats and request a clear. If a newer question owns the same device and tag, Stop leaves it alone. Use `clear_notification` to dismiss that question explicitly.
+
+Up to 100 repeating alerts can be active across all devices, including first sends in progress. At the limit, replacing an existing device and tag still works. A new alert returns a dispatch error before sending to that device.
 
 ```yaml
 action: android_device_control.stop_notify_until_acknowledged
@@ -507,6 +509,8 @@ An acknowledgement clears that device’s alert. With `first_response_wins: true
 - **Expiry** fires once per device with `reason`, `attempts`, `tag`, `device_id` and `session_id`. Reasons are `attempts_exhausted`, `deadline_reached` and `restart`. A retained button can still acknowledge within 24 hours of the first attempt. Set `clear_on_expiry: true` to request removal at the end of the schedule.
 - **Restart or reload** stops repeating by default and reports `restart`. There is no automatic clearing at startup. Set `resume_after_restart: true` to resume at the current slot, skip missed retries and keep the original deadline. This saves the title, message and repeat options in HA storage until the repeats end.
 - **Escalation** can change the final repeat’s channel with `escalation_channel` or speak the message at maximum alarm volume with `escalation_speech: true`. These options need at least two attempts. To notify a backup person, use the [escalation blueprint](blueprints/automation/escalate_android_alert.yaml) or [a custom automation](docs/NOTIFICATION_EXAMPLES.md#escalate-to-another-person).
+
+If HA cannot read the session file, the integration preserves it and retries in the background. Actions that depend on saved sessions return an error until a read succeeds.
 
 The integration stores bounded routing and session metadata, including webhook IDs, for up to 24 hours. Regular prompt text and replies are excluded from this file. Removing the integration deletes the session file. Independently, Home Assistant logs, traces and backups may retain data.
 
