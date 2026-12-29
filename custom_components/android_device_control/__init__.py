@@ -8,6 +8,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.storage import Store
 
+from .card import async_setup_card
 from .const import CONF_DASHBOARD_DEVICES
 from .notifications import STORE_KEY, STORE_VERSION
 from .services import async_register_services, async_unregister_services
@@ -35,6 +36,8 @@ async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> Non
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Android Device Control from a config entry."""
+    if "frontend" in hass.config.components:
+        await async_setup_card(hass, entry)
     entry.runtime_data = None
     if CONF_DASHBOARD_DEVICES in entry.options:
         await _async_options_updated(hass, entry)

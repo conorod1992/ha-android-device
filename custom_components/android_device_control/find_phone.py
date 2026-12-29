@@ -20,6 +20,7 @@ from homeassistant.const import (
 from homeassistant.core import Event, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_state_change_event
 
 from .commands import IMMEDIATE_DELIVERY, payload, tts_payload
@@ -54,6 +55,7 @@ SendCommand = Callable[[AndroidTarget, dict[str, Any]], Awaitable[None]]
 
 EVENT_ANDROID_INTENT_RECEIVED = "android.intent_received"
 USER_PRESENT_INTENT = "android.intent.action.USER_PRESENT"
+SIGNAL_FIND_PHONE = f"{DOMAIN}_find_phone_"
 KEYGUARD_LOCKED_UNIQUE_ID = "keyguard_locked"
 
 
@@ -219,7 +221,14 @@ class FindPhoneManager:
             self._async_repeat(session),
             f"{DOMAIN} Find Phone {target.device_id}",
         )
+        if self.sessions.get(target.device_id) is session:
+            self._publish(target.device_id, active=True)
         return session
+
+    def _publish(self, device_id: str, *, active: bool) -> None:
+        """Publish session activity without exposing phone or notification data."""
+        if isinstance(self.hass, HomeAssistant):
+            async_dispatcher_send(self.hass, SIGNAL_FIND_PHONE + device_id, active)
 
     async def async_stop(
         self, target: AndroidTarget, *, turn_off_flashlight: bool = False
@@ -266,8 +275,8 @@ class FindPhoneManager:
         tasks = [session.task for session in sessions if session.task is not None]
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        self.sessions.clear()
         for session in sessions:
+            self._remove_if_current(session)
             session.stop_complete.set()
 
     async def _async_repeat(self, session: FindPhoneSession) -> None:
@@ -649,6 +658,7 @@ class FindPhoneManager:
         """Remove a session without allowing an old task to remove its replacement."""
         if self.sessions.get(session.device_id) is session:
             self.sessions.pop(session.device_id, None)
+            self._publish(session.device_id, active=False)
 
 
 def _registration_device_id(hass: HomeAssistant, target: AndroidTarget) -> str | None:

@@ -1,6 +1,7 @@
 {
   "domain": "android_device_control",
   "name": "Android Device Control",
+  "after_dependencies": ["frontend"],
   "codeowners": ["@conorod1992"],
   "config_flow": true,
   "dependencies": ["mobile_app"],
