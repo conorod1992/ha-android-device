@@ -86,5 +86,22 @@
     "notification_expired": {
       "trigger": "mdi:bell-alert"
     }
+  },
+  "entity": {
+    "button": {
+      "find_phone": {
+        "default": "mdi:cellphone-sound"
+      }
+    },
+    "number": {
+      "media_volume": {
+        "default": "mdi:volume-high"
+      }
+    },
+    "select": {
+      "ringer_mode": {
+        "default": "mdi:bell"
+      }
+    }
   }
 }

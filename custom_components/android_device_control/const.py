@@ -3,6 +3,7 @@
 DOMAIN = "android_device_control"
 
 ATTR_DEVICE_ID = "device_id"
+CONF_DASHBOARD_DEVICES = "dashboard_devices"
 
 SERVICE_SET_RINGER_MODE = "set_ringer_mode"
 SERVICE_SET_VOLUME = "set_volume"

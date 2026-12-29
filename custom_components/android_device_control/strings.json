@@ -4,15 +4,15 @@
     "step": {
       "user": {
         "title": "Set up Android Device Control",
-        "description": "Found {device_count} Android Companion App device(s): {device_names}. {ready_count} currently have the registration and push metadata needed for command dispatch. No notify-service mapping is required. This integration creates actions, not normal control entities. After setup, choose Android Device Control actions in Automations or Scripts. To inspect a device later, open Developer tools → Actions and run Check device compatibility."
+        "description": "Found {device_count} Android Companion devices including {device_names}. {ready_count} are ready for commands. Select Android Device Control actions in Automations or Scripts. To add dashboard controls later, open the integration options."
       },
       "devices_unready": {
         "title": "Some Android devices need attention",
-        "description": "Found {device_count} Android Companion App devices: {device_names}. {ready_count} are ready for dispatch. Check these devices: {unready_devices}. You can finish setup now. Then open Developer tools → Actions, select Android Device Control: Check device compatibility, and inspect each named device for registration and push details. This integration adds actions to Automations and Scripts; it creates no control entities."
+        "description": "Found {device_count} Android devices including {device_names}. {ready_count} are ready for commands. Review {unready_devices}. You can finish setup now and run Check device compatibility from Developer tools → Actions."
       },
       "no_devices": {
         "title": "No Android devices found",
-        "description": "Android Device Control adds actions, not normal control entities. No compatible registration was found yet. Install the official Home Assistant Companion App for Android, register it with this Home Assistant instance, and enable Mobile App push notifications. You can finish setup now; no manual device or notify-service mapping is required. After a device is registered, choose Android Device Control actions in Automations or Scripts."
+        "description": "Register the Home Assistant Companion App on an Android phone or tablet and enable push notifications. You can finish setup now. Actions will be available in Automations and Scripts. Add dashboard controls later in the integration options."
       }
     },
     "abort": {
@@ -190,6 +190,42 @@
         "reason": {
           "name": "Reason",
           "description": "Match why the alert stopped repeating."
+        }
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Dashboard controls",
+        "description": "Add a Find Phone button, a ringer mode selector and a media volume slider for each selected phone or tablet. Enable the Ringer mode and Volume level (music) sensors in Companion for audio controls. Clear the selection to remove the controls.",
+        "data": {
+          "dashboard_devices": "Android devices"
+        }
+      }
+    },
+    "error": {
+      "unsupported_device": "Choose a registered Android phone or tablet."
+    }
+  },
+  "entity": {
+    "button": {
+      "find_phone": {
+        "name": "Find {device_name}"
+      }
+    },
+    "number": {
+      "media_volume": {
+        "name": "{device_name} media volume"
+      }
+    },
+    "select": {
+      "ringer_mode": {
+        "name": "{device_name} ringer mode",
+        "state": {
+          "normal": "Normal",
+          "vibrate": "Vibrate",
+          "silent": "Silent"
         }
       }
     }
