@@ -20,7 +20,7 @@ from homeassistant.helpers import config_validation as cv
 
 from .alert_index import describe_alert, select_alerts
 from .apps import packages_for, resolve_app
-from .audio import volume_level
+from .audio import active_media_package, volume_level
 from .commands import (
     ALARM_SEARCH_MODES,
     BLE_SETTINGS,
@@ -306,14 +306,34 @@ def _broadcast_builder(data: dict[str, Any]) -> dict[str, Any]:
     return intent_payload("command_broadcast_intent", data)
 
 
-def _media_builder(data: dict[str, Any]) -> dict[str, Any]:
-    return payload(
-        "command_media",
-        {
-            "media_command": data["media_command"],
-            "media_package_name": resolve_app(data, capability="media"),
-        },
+async def _async_media_control(hass: HomeAssistant, call: ServiceCall) -> None:
+    """Keep the required Companion package field even with automatic selection."""
+    targets, failures = _resolve_targets_independently(hass, call.data[ATTR_DEVICE_ID])
+    data = dict(call.data)
+    explicit = (
+        resolve_app(data, capability="media")
+        if "app" in data or "package_name" in data
+        else None
     )
+
+    async def send(target: AndroidTarget) -> None:
+        package = explicit or active_media_package(hass, target)
+        if not package or PACKAGE_ID_PATTERN.fullmatch(package) is None:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="media_session_unavailable",
+                translation_placeholders={"device_name": target.device_name},
+            )
+        await _async_send(
+            hass,
+            target,
+            payload(
+                "command_media",
+                {"media_command": data["media_command"], "media_package_name": package},
+            ),
+        )
+
+    await _async_send_per_target("command_media", targets, send, failures)
 
 
 def _screen_brightness_builder(data: dict[str, Any]) -> dict[str, Any]:
@@ -932,12 +952,22 @@ async def _async_set_volume(hass: HomeAssistant, call: ServiceCall) -> None:
             ),
         )
 
+    await _async_send_per_target("command_volume_level", targets, send, failures)
+
+
+async def _async_send_per_target(
+    command: str,
+    targets: list[AndroidTarget],
+    send: Callable[[AndroidTarget], Awaitable[None]],
+    failures: list[dict[str, Any]],
+) -> None:
+    """One unavailable sensor must not interrupt other devices."""
     results = await asyncio.gather(
         *(send(target) for target in targets), return_exceptions=True
     )
     if len(results) == 1 and isinstance(results[0], ServiceValidationError):
         raise results[0]
-    _check_dispatch("command_volume_level", targets, results, failures)
+    _check_dispatch(command, targets, results, failures)
 
 
 async def _async_handle_with_response(
@@ -1379,17 +1409,17 @@ def async_register_services(
         _schema({vol.Required("mode"): vol.In(DND_MODES)}),
         lambda data: payload("command_dnd", {"command": data["mode"]}),
     )
-    _register(
+    _register_action(
         hass,
         SERVICE_MEDIA_CONTROL,
-        _schema(
+        partial(_async_media_control, hass),
+        schema=_schema(
             {
                 vol.Required("media_command"): vol.In(MEDIA_COMMANDS),
                 vol.Optional("app"): vol.In(packages_for("media") | {"custom"}),
                 vol.Optional("package_name"): _package_id,
             }
         ),
-        _media_builder,
     )
     simple_messages = {
         SERVICE_STOP_TTS: "command_stop_tts",

@@ -287,3 +287,25 @@ def test_sms_spaces_and_literal_plus():
     assert data_of(sms_payload({"message": "A B+C"}))["intent_uri"].endswith(
         "body=A%20B%2BC"
     )
+
+
+@pytest.mark.parametrize(
+    ("code", "uri"),
+    [
+        ("*100#", "tel:*100%23"),
+        ("*#06#", "tel:*%2306%23"),
+        ("#31#+353123", "tel:%2331%23+353123"),
+    ],
+)
+def test_dial_codes_open_dialler_without_creating_a_fragment(code, uri):
+    data = data_of(dial_payload({"phone_number": code}))
+    assert data["intent_action"] == "android.intent.action.DIAL"
+    assert data["intent_uri"] == uri
+
+
+@pytest.mark.parametrize(
+    "number", ["*#", "12?x=y", "123;456", "123%23", "tel:123", "123\n4"]
+)
+def test_dial_codes_disallow_uri_injection(number):
+    with pytest.raises(vol.Invalid):
+        dial_payload({"phone_number": number})

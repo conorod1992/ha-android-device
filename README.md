@@ -305,7 +305,7 @@ A common pattern is:
 | Brightness and screen timeout | Modify system settings permission |
 | Opening webviews, apps or activities | Display over other apps may be required |
 | Alarms and timers | A compatible clock app must support the requested Android action |
-| Media control | Notification access and an active media session for the selected app |
+| Media control | Notification access and an active media session. Enable the Media session sensor for automatic app selection. |
 | Wake word detection | Home Assistant must be the default digital assistant and microphone access is required |
 | Location | Appropriate location/background permissions; updates are best-effort |
 | BLE and beacon monitoring | Relevant Companion sensors/settings and Android Bluetooth permissions |
@@ -1019,7 +1019,7 @@ The integration resolves the selected Home Assistant device through its Mobile A
 
 This avoids relying on name matching and helps prevent accidentally targeting a different device with a similar name.
 
-For multi-device actions, each target is resolved and sent independently. A stale or failing target does not block valid devices, and notification actions can return per-device dispatch status. `ask_and_wait` returns a single answer, timeout or cancellation.
+For multi-device actions, each target is resolved and sent independently. A stale or failing target does not block valid devices, and notification actions can return per-device dispatch status. `ask_and_wait` returns a single answer, timeout, cancellation or empty home selection.
 
 ### Brightness
 
@@ -1039,7 +1039,20 @@ data:
 
 Use exactly one of `level` (an absolute Android volume step) or `percentage` (a whole number from 0 to 100). Percentage mode requires the matching enabled Companion volume sensor with a valid current reading and `min` and `max` attributes. The integration scales each phone separately and rounds to the nearest step. For a call stream with a minimum of 1, 0% requests level 1. Use `level` when a sensor is unavailable.
 
+### Control media without choosing an app
+
+Enable **Media session** in Companion and grant notification access. Leave both `app` and `package_name` blank. Each target uses its own sensor to find one playing app. If none are playing, one paused app can be selected. A missing, disabled or ambiguous sensor cannot select an app. Choose an explicit `app` or `package_name` in that case.
+
+```yaml
+action: android_device_control.media_control
+data:
+  device_id: YOUR_DEVICE_ID
+  media_command: pause
+```
+
 ### Intent/provider behaviour
+
+`dial_number` also accepts dial codes. Quote a value such as `phone_number: "*100#"` in YAML. This opens Android's dial screen with `ACTION_DIAL`. The integration does not request a direct call. Dialler and carrier support for codes varies.
 
 `show_map` and `navigate_to` preserve coordinate precision, including small decimal values. `navigate_to` can use Android’s standard map handling, Google Maps, or Waze. `compose_sms` encodes spaces as `%20` and literal plus signs as `%2B`. The receiving app controls how it renders the text.
 

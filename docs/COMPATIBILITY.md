@@ -18,7 +18,7 @@ The original command inventory was reviewed on 2026-10-31. The v3 changes also a
 | `command_flashlight` | Implemented | `set_flashlight` |
 | `command_high_accuracy_mode` | Implemented | `set_high_accuracy_mode`, `set_high_accuracy_interval` |
 | `command_launch_app` | Implemented | `launch_app` |
-| `command_media` | Implemented | `media_control`; all eight documented media operations |
+| `command_media` | Implemented | `media_control` sends the required package explicitly or resolves a unique playing or paused app from the Companion Media session sensor |
 | `command_ringer_mode` | Implemented | `set_ringer_mode` |
 | `command_screen_brightness_level` | Implemented | `set_screen_brightness`; friendly 0–100% converted to raw 0–255, with legacy raw YAML retained |
 | `command_screen_off_timeout` | Implemented | `set_screen_timeout` |
@@ -50,7 +50,7 @@ contracts instead of raw fields.
 | `share_url` | `ACTION_SEND` + `text/plain` | Validated HTTP(S) URL with optional accompanying text and subject |
 | `show_map` | `geo:` / Waze URL | Generic Android, optional Google Maps targeting, Waze web fallback |
 | `navigate_to` | `geo:` / Google Maps URLs / Waze Deep Links | Generic handling cannot guarantee turn-by-turn; provider modes are validated |
-| `dial_number` | `ACTION_DIAL` | UI only; no direct-call action or CALL_PHONE requirement |
+| `dial_number` | `ACTION_DIAL` | UI only. Dial codes can contain `*` and `#`. The latter is escaped as `%23`. |
 | `compose_sms` | `ACTION_SENDTO` + `smsto:` | Composition UI only |
 | `compose_email` | `ACTION_SENDTO` + `mailto:` | Email-capable handlers; composition UI only |
 | `create_calendar_event` | `ACTION_INSERT` + Calendar URI/extras | Opens editor; naive datetimes use Home Assistant's timezone |

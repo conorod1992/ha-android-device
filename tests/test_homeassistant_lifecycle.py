@@ -9,7 +9,7 @@ import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import Context, HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.storage import Store
 
 from custom_components.android_device_control import (
@@ -843,3 +843,104 @@ async def test_question_timeout_reports_only_its_own_receipts(
         assert data.get("confirmation", False) is confirm
         if confirm:
             assert data["titleLocKey"].removeprefix("adc:") not in saved
+
+
+async def test_media_package_resolves_per_phone_without_guessing(
+    server, monkeypatch, caplog
+):
+    hass, calls = server
+    await async_setup_entry(hass, entry())
+    targets = {
+        key: AndroidTarget(key, key, "hook-" + key, "mobile_app_" + key)
+        for key in (
+            "first",
+            "second",
+            "ambiguous",
+            "mismatch",
+            "disabled",
+            "broken",
+            "stale",
+        )
+    }
+    monkeypatch.setattr(
+        services_module,
+        "resolve_android_targets",
+        lambda _hass, ids: [targets[i] for i in ids],
+    )
+    register_routes(hass, *targets.values())
+    ids = {f"hook-{key}_media_session": f"sensor.renamed_{key}" for key in targets}
+    entries = {
+        entity: SimpleNamespace(
+            device_id="other" if key == "mismatch" else key, disabled=key == "disabled"
+        )
+        for key, entity in zip(targets, ids.values(), strict=True)
+    }
+    registry = SimpleNamespace(
+        async_get_entity_id=lambda domain, platform, unique_id: ids.get(unique_id),
+        async_get=entries.get,
+    )
+    monkeypatch.setattr(audio.er, "async_get", lambda _hass: registry)
+
+    async def record(call):
+        calls.append(call)
+
+    for target in targets.values():
+        hass.services.async_register("notify", target.notify_service, record)
+        hass.states.async_set(
+            f"sensor.renamed_{target.device_id}",
+            "Playing",
+            {"playback_state_com.example.video": "Playing"},
+        )
+    hass.states.async_set(
+        "sensor.renamed_first",
+        "Playing",
+        {
+            "playback_state_com.player.one": "Playing",
+            "playback_state_com.other": "Paused",
+        },
+    )
+    hass.states.async_set(
+        "sensor.renamed_second", "Paused", {"playback_state_com.music.two": "Paused"}
+    )
+    hass.states.async_set(
+        "sensor.renamed_ambiguous",
+        "Playing",
+        {"playback_state_com.a": "Playing", "playback_state_com.b": "Playing"},
+    )
+    hass.states.async_set(
+        "sensor.renamed_broken", "Playing", {"playback_state_invalid!": "Playing"}
+    )
+    hass.states.async_set(
+        "sensor.renamed_stale", "unavailable", {"playback_state_com.stale": "Playing"}
+    )
+    await hass.services.async_call(
+        DOMAIN,
+        "media_control",
+        {"device_id": list(targets), "media_command": "play_pause"},
+        blocking=True,
+    )
+    assert [call.data["data"]["media_package_name"] for call in calls] == [
+        "com.player.one",
+        "com.music.two",
+    ]
+    assert all(call.data["data"]["ttl"] == 1 for call in calls)
+    assert "ambiguous" in caplog.text
+    with pytest.raises(ServiceValidationError) as raised:
+        await hass.services.async_call(
+            DOMAIN,
+            "media_control",
+            {"device_id": "ambiguous", "media_command": "pause"},
+            blocking=True,
+        )
+    assert raised.value.translation_key == "media_session_unavailable"
+    await hass.services.async_call(
+        DOMAIN,
+        "media_control",
+        {
+            "device_id": "ambiguous",
+            "media_command": "pause",
+            "app": "com.spotify.music",
+        },
+        blocking=True,
+    )
+    assert calls[-1].data["data"]["media_package_name"] == "com.spotify.music"

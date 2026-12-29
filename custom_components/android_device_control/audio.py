@@ -27,6 +27,25 @@ def audio_entity_id(
     return entity_id
 
 
+def active_media_package(hass: HomeAssistant, target: AndroidTarget) -> str | None:
+    """Identify a single playing app, or a single paused app when none is playing."""
+    entity_id = audio_entity_id(hass, target, "media_session")
+    state = hass.states.get(entity_id) if entity_id else None
+    if state is None or state.state.casefold() in {"unknown", "unavailable"}:
+        return None
+    # Companion keys these attributes by package, not by an entity name.
+    sessions = {
+        key.removeprefix("playback_state_"): value.casefold()
+        for key, value in state.attributes.items()
+        if key.startswith("playback_state_") and isinstance(value, str)
+    }
+    for status in ("playing", "paused"):
+        matches = [package for package, value in sessions.items() if value == status]
+        if matches:
+            return matches[0] if len(matches) == 1 else None
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class Volume:
     """One volume reading and the stream's inclusive range."""
