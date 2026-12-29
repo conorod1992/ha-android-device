@@ -363,3 +363,45 @@ async def test_snooze_is_local_and_acknowledgement_still_wins():
         assert opts.group.winner == sibling.session_id
     finally:
         await manager.async_shutdown()
+
+
+async def test_last_reminder_before_token_expiry_survives_reload(monkeypatch):
+    hass, recorder, store = FakeHass(), Recorder(), FakeStore()
+    manager = NotificationManager(hass, recorder.send, store)
+    try:
+        session = await manager.async_start_acknowledgement(
+            PHONE,
+            ack_options(
+                max_attempts=20,
+                repeat_interval=3600,
+                snooze_duration=3600,
+                resume_after_restart=True,
+            ),
+        )
+        now = session.created_at
+        monkeypatch.setattr(notifications.time, "time", lambda: now)
+        for _ in range(12):
+            now += 3599
+            await manager._async_handle_action(
+                SimpleNamespace(
+                    data={"action": session.snooze_action(session.next_slot)}
+                )
+            )
+            now += 3600
+            session.rescheduled.set()
+            for _ in range(10):
+                await asyncio.sleep(0)
+                if not session.snoozed:
+                    break
+            assert not session.snoozed
+        assert session.next_due > session.expires_at
+        assert session.expires_at == now + 12
+        assert recorder.calls[-1][1]["data"]["ttl"] == 12_000
+        await manager.async_shutdown()
+        manager = NotificationManager(hass, recorder.send, store)
+        await manager._async_ensure_loaded()
+        assert manager.acknowledgements[session.key].expires_at == now + 12
+        await manager._async_handle_action(answer(session))
+        assert hass.bus.fired[-1][0] == EVENT_NOTIFICATION_ACKNOWLEDGED
+    finally:
+        await manager.async_shutdown()

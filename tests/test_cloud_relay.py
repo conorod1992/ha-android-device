@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from custom_components.android_device_control import find_phone
+from custom_components.android_device_control import find_phone, notifications
 from custom_components.android_device_control.const import (
     EVENT_NOTIFICATION_RECEIVED,
     NOTIFICATION_CONFIRMATION_KEY,
@@ -102,9 +102,12 @@ async def test_official_cloud_transform_round_trip(monkeypatch):
     finder = FindPhoneManager(hass, recorder.send)
     await finder.async_start(PHONE, options(sound_mode="tts", flashlight=True))
     await finder.async_shutdown()
-    await manager.async_start_acknowledgement(
-        PHONE, ack_options(repeat_interval=300, snooze_duration=600)
-    )
+    with monkeypatch.context() as clock:
+        now = notifications.time.time()
+        clock.setattr(notifications.time, "time", lambda: now)
+        await manager.async_start_acknowledgement(
+            PHONE, ack_options(repeat_interval=300, snooze_duration=600)
+        )
     await manager.async_stop_acknowledgement(PHONE, "door")
     await manager.async_deliver_display(
         PHONE,

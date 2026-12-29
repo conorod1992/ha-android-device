@@ -156,3 +156,56 @@ async def test_failed_backup_does_not_cancel_primary(monkeypatch, caplog):
         assert first.attempts_sent == 3
     finally:
         await manager.async_shutdown()
+
+
+async def test_restart_near_next_repeat_preserves_delivery_and_backup_deadlines(
+    monkeypatch,
+):
+    hass, recorder, store = FakeHass(), Recorder(), FakeStore()
+    manager = NotificationManager(hass, recorder.send, store)
+    first = await manager.async_start_acknowledgement(PHONE, options())
+    await manager.async_shutdown()
+    manager = NotificationManager(hass, recorder.send, store)
+    try:
+        now = first.created_at + 118
+        monkeypatch.setattr(notifications.time, "time", lambda: now)
+        await manager._async_ensure_loaded()
+        await advance(manager, monkeypatch, now)
+        assert {t for t, _ in recorder.calls[1:]} == {PHONE, BACKUP}
+        for target, body in recorder.calls[1:]:
+            assert body["data"]["ttl"] == 2_000
+            active = manager.acknowledgements[(target.device_id, "door")]
+            assert active.next_due == now + 2
+            assert active.expires_at == first.expires_at
+        await manager.async_shutdown()
+        manager = NotificationManager(hass, recorder.send, store)
+        await manager._async_ensure_loaded()
+        await advance(manager, monkeypatch, now + 2)
+        assert len(recorder.calls) == 5
+        assert {t for t, _ in recorder.calls[-2:]} == {PHONE, BACKUP}
+        assert all(b["data"]["channel"] == "Loud" for _, b in recorder.calls[-2:])
+        await advance(manager, monkeypatch, first.expires_at)
+        assert not manager.acknowledgements
+    finally:
+        await manager.async_shutdown()
+
+
+async def test_backup_waiting_on_another_tag_owner_skips_missed_slot(monkeypatch):
+    recorder = Recorder()
+    manager = NotificationManager(FakeHass(), recorder.send)
+    try:
+        async with manager._ack_locks.get((BACKUP.device_id, "door")):
+            first = await manager.async_start_acknowledgement(PHONE, options())
+            await advance(manager, monkeypatch, first.created_at + 61)
+            assert all(t != BACKUP for t, _ in recorder.calls)
+            await advance(manager, monkeypatch, first.created_at + 143)
+        await asyncio.gather(*manager._requests)
+        sent = [body for t, body in recorder.calls if t == BACKUP]
+        assert len(sent) == 1
+        assert sent[0]["data"]["channel"] == "Loud"
+        assert sent[0]["data"]["ttl"] == 37_000
+        joined = manager.acknowledgements[(BACKUP.device_id, "door")]
+        assert joined.attempts_sent == 1
+        assert joined.next_due == first.expires_at
+    finally:
+        await manager.async_shutdown()

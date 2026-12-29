@@ -376,6 +376,8 @@ async def test_acknowledgement_repeats_immediately_then_stops_at_maximum(
     manager = NotificationManager(FakeHass(), recorder.send)
     monkeypatch.setattr(module.asyncio, "wait_for", instant_timeout)
 
+    now = module.time.time()
+    monkeypatch.setattr(module.time, "time", lambda: now)
     session = await manager.async_start_acknowledgement(phone, ack_options())
     await session.task
 

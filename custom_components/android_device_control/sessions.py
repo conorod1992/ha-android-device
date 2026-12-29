@@ -163,6 +163,21 @@ class AcknowledgementSession:
             + self.options.max_attempts * self.options.repeat_interval,
         )
 
+    @property
+    def following_slot(self) -> int:
+        """Return the next slot after the notification being dispatched."""
+        return self.next_slot + int(self.attempts_sent > 0)
+
+    def attempt_ttl_ms(self, now: float) -> int:
+        """Give a delayed attempt only the remainder of its scheduled window."""
+        interval = self.options.repeat_interval
+        until = min(
+            self.created_at + self.schedule_shift + self.following_slot * interval,
+            self.expires_at,
+        )
+        # The relay omits zero. One millisecond requests immediate delivery.
+        return max(1, min(int(interval * 1000), math.ceil((until - now) * 1000)))
+
     def snooze_action(self, slot: int) -> str:
         """Bind a snooze action to a specific attempt on one device."""
         return f"{SNOOZE_ACTION_PREFIX}{slot}_{self.action_token}"
@@ -402,8 +417,15 @@ def restore_acknowledgement(
     if not (
         MIN_ACK_REPEAT_INTERVAL <= interval <= MAX_ACK_REPEAT_INTERVAL
         and stale.attempts_sent <= slot <= limit <= MAX_ACK_ATTEMPTS
-        and 0 <= slot * interval + shift <= SESSION_TTL
-        and (duration or not (shift or data.get("snoozed")))
+        # After a snooze the next slot can fall beyond the token lifetime.
+        # The previous slot must still be valid. expires_at caps the wait.
+        and 0 <= slot * interval + shift < SESSION_TTL + interval
+        and (duration or not data.get("snoozed"))
+        and (
+            duration
+            or not shift
+            or (stale.origin and stale.origin.backup and shift > 0)
+        )
     ):
         raise ValueError("Invalid saved alert schedule")
     backups = _restore_backups(data, stale, limit)

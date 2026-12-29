@@ -78,6 +78,33 @@ class _SessionLoadError(HomeAssistantError):
     """The existing store must remain untouched until it can be read."""
 
 
+def _new_alert_session(
+    target: AndroidTarget,
+    options: AcknowledgementOptions,
+    started_at: float | None,
+    schedule_shift: float,
+) -> AcknowledgementSession:
+    """Start a new schedule or join the remaining slots on an existing one."""
+    session = AcknowledgementSession(
+        target=target,
+        session_id=uuid4().hex,
+        action_token=f"{ACK_NOTIFICATION_ACTION_PREFIX}{uuid4().hex}",
+        options=options,
+        stop_event=asyncio.Event(),
+        created_at=time.time() if started_at is None else started_at,
+        schedule_shift=schedule_shift,
+    )
+    if started_at is not None:
+        # A backup can wait behind another operation on the same tag.
+        # Skip any slots missed while waiting and keep the original limit.
+        now = time.time()
+        if now >= session.expires_at:
+            raise HomeAssistantError("Backup alert has expired")
+        elapsed = (now - started_at - schedule_shift) / options.repeat_interval
+        session.next_slot = max(1, int(elapsed) + 1)
+    return session
+
+
 def _action_payloads(
     tokens: dict[str, str],
     actions: list[dict[str, str]],
@@ -717,6 +744,9 @@ class NotificationManager:
         self,
         target: AndroidTarget,
         options: AcknowledgementOptions,
+        *,
+        started_at: float | None = None,
+        schedule_shift: float = 0,
     ) -> AcknowledgementSession:
         """Dispatch a replacement before retiring the prior working session."""
         await self._async_ensure_loaded()
@@ -753,14 +783,7 @@ class NotificationManager:
                         f"Limit of {MAX_PERSISTED_ACKNOWLEDGEMENTS} active alerts "
                         "reached. Stop an existing alert before starting another."
                     )
-            session = AcknowledgementSession(
-                target=target,
-                session_id=uuid4().hex,
-                action_token=f"{ACK_NOTIFICATION_ACTION_PREFIX}{uuid4().hex}",
-                options=options,
-                stop_event=asyncio.Event(),
-                created_at=time.time(),
-            )
+            session = _new_alert_session(target, options, started_at, schedule_shift)
             # An action may arrive while notify is still returning. Let that
             # handler find this token and wait for ownership under the key lock,
             # without retiring the old working session until dispatch succeeds.
@@ -957,19 +980,25 @@ class NotificationManager:
             backup_targets=(),
             backup_after=0,
             escalation_speech=False,
-            channel=(options.escalation_channel or options.channel)
-            if remaining == 1
-            else options.channel,
         )
+        shift = session.schedule_shift + session.next_slot * options.repeat_interval
         for target in options.backup_targets:
-            self._background(self._async_join_backup(target, backup))
+            self._background(
+                self._async_join_backup(target, backup, session.created_at, shift)
+            )
 
     async def _async_join_backup(
-        self, target: AndroidTarget, options: AcknowledgementOptions
+        self,
+        target: AndroidTarget,
+        options: AcknowledgementOptions,
+        started_at: float,
+        shift: float,
     ) -> None:
         """Acquire the backup's own lock without delaying a primary reminder."""
         try:
-            await self.async_start_acknowledgement(target, options)
+            await self.async_start_acknowledgement(
+                target, options, started_at=started_at, schedule_shift=shift
+            )
         except Exception:  # noqa: BLE001 - a backup cannot interrupt primary repeats
             if not self._closing and not (options.group and options.group.winner):
                 _LOGGER.warning(
@@ -983,7 +1012,7 @@ class NotificationManager:
         self._schedule_backups(session)
         final = session.next_slot == options.max_attempts - 1
         try:
-            await self._send_acknowledgement_attempt(session, final=final)
+            await self._send_acknowledgement_attempt(session)
         except Exception:  # noqa: BLE001 - later attempts remain useful
             _LOGGER.warning(
                 "Managed notification attempt failed for %s",
@@ -1041,10 +1070,14 @@ class NotificationManager:
             await self._clear(late.target, late.tag)
 
     async def _send_acknowledgement_attempt(
-        self, session: AcknowledgementSession, *, final: bool = False
+        self, session: AcknowledgementSession
     ) -> None:
         channel = session.options.channel
-        if final and session.options.escalation_channel:
+        next_slot = session.following_slot
+        if (
+            next_slot == session.options.max_attempts
+            and session.options.escalation_channel
+        ):
             channel = session.options.escalation_channel
         data = {
             "tag": session.options.tag,
@@ -1053,7 +1086,7 @@ class NotificationManager:
             # Each attempt can queue until its successor is due. Avoid piling
             # up stale copies or expiring the last attempt at dispatch.
             "priority": "high",
-            "ttl": int(session.options.repeat_interval * 1000),
+            "ttl": session.attempt_ttl_ms(time.time()),
             "sticky": "true",
             "actions": [
                 {
@@ -1062,24 +1095,21 @@ class NotificationManager:
                 }
             ],
         }
-        if duration := session.options.snooze_duration:
-            next_slot = session.next_slot + int(session.attempts_sent > 0)
-            if (
-                next_slot < session.options.max_attempts
-                and time.time() + duration < session.created_at + SESSION_TTL
-            ):
-                delay = (
-                    f"{duration / 60:g} min"
-                    if duration % 60 == 0
-                    else f"{duration:g} sec"
-                )
-                data["actions"].append(
-                    {
-                        "action": session.snooze_action(next_slot),
-                        "title": session.options.snooze_label
-                        or f"Remind me in {delay}",
-                    }
-                )
+        duration = session.options.snooze_duration
+        if (
+            duration
+            and next_slot < session.options.max_attempts
+            and time.time() + duration < session.created_at + SESSION_TTL
+        ):
+            delay = (
+                f"{duration / 60:g} min" if duration % 60 == 0 else f"{duration:g} sec"
+            )
+            data["actions"].append(
+                {
+                    "action": session.snooze_action(next_slot),
+                    "title": session.options.snooze_label or f"Remind me in {delay}",
+                }
+            )
         await self._send(
             session.target,
             {
