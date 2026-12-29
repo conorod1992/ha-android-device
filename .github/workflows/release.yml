@@ -142,4 +142,5 @@ jobs:
           gh release create "v$VERSION" \
             --target "$RELEASE_SHA" \
             --title "v$VERSION" \
+            --notes "Before updating, [review breaking changes and upgrade guidance]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/v$VERSION/docs/UPGRADING.md)." \
             --generate-notes
