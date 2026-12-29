@@ -6,8 +6,8 @@ Use a single card on a shared dashboard to choose one of several Android phones 
 
 ## Add the card
 
-1. Install Android Device Control through HACS as an **integration**, restart Home Assistant and add the integration under **Settings → Devices & services**. Existing users can keep their entry.
-2. Reload the dashboard in your browser or reopen the Companion App. The integration serves the card from its own directory and registers it with Home Assistant. No separate HACS dashboard package, resource entry or file under `www` is required.
+1. [Install Android Device Control](../README.md#installation) as an **integration** through Marketplace (HA 2026.11 and newer) or standalone HACS (older supported versions), restart Home Assistant and add the integration under **Settings → Devices & services**. Existing users can keep their entry.
+2. Reload the dashboard in your browser or reopen the Companion App. The integration serves the card from its own directory and registers it with Home Assistant. No separate dashboard package, resource entry or file under `www` is required.
 3. Edit your dashboard. Choose **Add card → By card** and search for **Find phone**. If your version opens the card list directly, just search there.
 4. Tick the devices to include. The editor checks Mobile App registrations and skips iOS and identifiable Wear OS devices. Give phones with similar names distinct nicknames. These apply only to this card.
 5. Set the title and options, then select **Save** and **Done**. The card works independently of the optional button, ringer and media volume entities.

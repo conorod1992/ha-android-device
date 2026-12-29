@@ -18,7 +18,7 @@ You normally **do not need to know your `notify.mobile_app_*` action name, Andro
 > [!NOTE]
 > This integration does not install anything extra on your Android device. It uses the official Home Assistant Companion App and its existing notification-command support.
 
-[Open repository in HACS](https://my.home-assistant.io/redirect/hacs_repository/?owner=conorod1992&repository=ha-android-device&category=integration) · [Add integration after installation](https://my.home-assistant.io/redirect/config_flow_start/?domain=android_device_control)
+[Installation options](#installation) · [Open in standalone HACS](https://my.home-assistant.io/redirect/hacs_repository/?owner=conorod1992&repository=ha-android-device&category=integration) · [Add integration after installation](https://my.home-assistant.io/redirect/config_flow_start/?domain=android_device_control)
 
 ## Contents
 
@@ -71,25 +71,22 @@ Some actions require extra Android permissions. For example, changing brightness
 
 ## Installation
 
-### HACS
+### Marketplace (Home Assistant 2026.11 and newer)
 
-If you already use HACS:
+1. Open **Settings → Marketplace** and search for **Android Device Control**.
+2. If it is missing, choose **Add from link**, connect GitHub if prompted and enter `https://github.com/conorod1992/ha-android-device`. Select **Add**. Choose **Integration** if asked for the type.
+3. Open **Android Device Control** and install it. Adding the link alone only lists the repository.
+4. Restart Home Assistant. For a first installation, go to **Settings → Devices & services → Add integration** and select **Android Device Control**. Keep your existing entry when updating.
 
-1. Open **HACS** in Home Assistant.
-2. Add this repository as a **custom repository**:
-   `https://github.com/conorod1992/ha-android-device`
-3. Choose **Integration** as the repository type.
-4. Install **Android Device Control**.
-5. Restart Home Assistant.
-6. Go to **Settings → Devices & services**.
-7. Select **Add integration**.
-8. Search for **Android Device Control** and complete setup.
+Home Assistant includes [Marketplace](https://www.home-assistant.io/integrations/marketplace/) on these versions. Skip the standalone HACS installation.
 
-If this is your first custom HACS repository, adding the repository only makes it available in HACS. You still need to install it, restart Home Assistant, and then add the integration under **Devices & services**.
+### Standalone HACS (Home Assistant 2026.7.2 through 2026.10)
+
+1. Open **HACS** and add `https://github.com/conorod1992/ha-android-device` under **Custom repositories** as an **Integration**.
+2. Find **Android Device Control** in HACS and download it.
+3. Restart Home Assistant. For a first installation, go to **Settings → Devices & services → Add integration** and select **Android Device Control**. Keep your existing entry when updating.
 
 ### Manual installation
-
-If you are not using HACS:
 
 1. Download or clone this repository.
 2. Copy the folder:
@@ -150,7 +147,7 @@ tuning are grouped in collapsed sections. Expand them when needed. YAML field na
 
 ### Find phone card
 
-After installing or updating Android Device Control through HACS, restart Home Assistant and set up the integration. Refresh your browser or reopen Companion. The integration registers the card automatically. You do not need a separate frontend download, dashboard resource or dashboard entities.
+After installing or updating Android Device Control, restart Home Assistant and complete setup if needed. Refresh your browser or reopen Companion. The integration registers the card automatically. You do not need a separate frontend download, dashboard resource or dashboard entities.
 
 1. Edit a dashboard and select **Add card → By card**. Search for **Find phone**.
 2. Select the Android phones or tablets to include. Add an optional card title and nicknames, then choose ringing or speech and whether to use the flashlight.
@@ -904,7 +901,7 @@ Prefer a dedicated Android Device Control action whenever one exists. Dedicated 
 
 Make sure you:
 
-1. installed the repository in HACS rather than only adding it as a custom repository;
+1. installed the integration files after adding the repository to Marketplace or HACS;
 2. restarted Home Assistant after installation; and
 3. are using Home Assistant 2026.7.2 or newer.
 
