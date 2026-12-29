@@ -17,7 +17,9 @@ from custom_components.android_device_control.const import (
 from custom_components.android_device_control.device import AndroidTarget
 from custom_components.android_device_control.find_phone import FindPhoneManager
 from custom_components.android_device_control.notification_payloads import (
+    live_update_payload,
     notification_payload,
+    progress_notification_payload,
 )
 from custom_components.android_device_control.notifications import (
     NotificationManager,
@@ -51,6 +53,24 @@ async def test_official_cloud_transform_round_trip(monkeypatch):
         text_input=True,
         confirm_delivery=True,
     )
+    updates = []
+    for builder, number in (
+        (progress_notification_payload, 0),
+        (live_update_payload, 1),
+    ):
+        body = builder(
+            {
+                "tag": "same",
+                "title": "Upload",
+                "message": "Working",
+                "indeterminate": False,
+                "current": number,
+                "maximum": 10,
+                "icon": "mdi:upload",
+                "data": {"unknown_extra": "ignore"},
+            }
+        )
+        updates.append(await manager.async_send_confirmed(PHONE, body, "same"))
     finder = FindPhoneManager(hass, recorder.send)
     await finder.async_start(PHONE, options(sound_mode="tts", flashlight=True))
     await finder.async_shutdown()
@@ -78,7 +98,7 @@ async def test_official_cloud_transform_round_trip(monkeypatch):
         proc.communicate(json.dumps(bodies).encode()), 10
     )
     assert proc.returncode == 0
-    urgent, reply, wake, torch, control, speech = json.loads(output)
+    urgent, reply, progress, live, wake, torch, control, speech = json.loads(output)
     for result in (urgent, wake, torch, control, speech):
         assert result["android"] == {"ttl": 1, "priority": "high"}
     assert "command" not in wake["data"]
@@ -92,6 +112,20 @@ async def test_official_cloud_transform_round_trip(monkeypatch):
         (EVENT_NOTIFICATION_RECEIVED, confirmed.session_id),
         (EVENT_NOTIFICATION_RECEIVED, prompt.session_id),
     ]
+
+    assert live["data"]["live_update"] == "true"
+    for update in (live, progress, live):
+        data = update["data"]
+        assert data["tag"] == "same"
+        assert data["alert_once"] == "true"
+        assert data["notification_icon"] == "mdi:upload"
+        assert "unknown_extra" not in data
+        await manager._async_handle_received(SimpleNamespace(data=data))
+    assert [data["session_id"] for _, data in hass.bus.fired[2:]] == [
+        updates[1].session_id,
+        updates[0].session_id,
+    ]
+    assert not manager.confirmations
 
     # The relay removes the custom stop metadata. The webhook still identifies
     # the correct registration after the in-memory manager is replaced.

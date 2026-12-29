@@ -73,7 +73,7 @@ class Server:
             service=service,
             service_data={"device_id": self.device, **data},
             return_response=service.startswith("ask_")
-            or service in {"notify", "notify_until_acknowledged"},
+            or service in {"notify", "notify_until_acknowledged", "test_phone"},
         )
 
     def event(self, event_type, session_id):
@@ -327,6 +327,15 @@ def click_action(phone, label):
     button.click()
 
 
+def assert_notification_flag(record, name, bit):
+    # Android versions use either named flags or a hexadecimal mask.
+    if name in record:
+        return
+    match = re.search(r"\bflags=0x([0-9a-fA-F]+)", record)
+    assert match, record
+    assert int(match.group(1), 16) & bit, record
+
+
 def test_progress_and_clear(environment):
     server, phone = environment
     server.call(
@@ -339,6 +348,7 @@ def test_progress_and_clear(environment):
     )
     eventually(lambda: visible("E2E progress"))
     dump = notification_record("E2E progress")
+    assert_notification_flag(dump, "ONLY_ALERT_ONCE", 0x8)
     assert re.search(r"android.progress=(?:Integer \()?3(?:\)|\s)", dump)
     assert re.search(r"android.progressMax=(?:Integer \()?10(?:\)|\s)", dump)
     server.call(
@@ -432,7 +442,6 @@ def test_text_reply_returns_actual_input(environment):
         "ask_text",
         title="E2E text",
         message="Reply here",
-        tag="e2e-text",
         reply_label="E2E Reply",
     )
     session = result["response"]["devices"][0]["session_id"]
@@ -443,6 +452,12 @@ def test_text_reply_returns_actual_input(environment):
     event = server.event("android_device_control_notification_action", session)
     assert event["action_id"] == "reply"
     assert event["response_text"] == "Reply from Android"
+    # Companion posts the reply history after returning the action. Ensure the
+    # one-shot prompt stays gone after Android has closed the inline input.
+    phone.press("home")
+    eventually(lambda: not visible("E2E text"))
+    time.sleep(1)
+    assert not visible("E2E text")
 
 
 def test_delivery_receipt_comes_from_companion(environment):
@@ -459,3 +474,33 @@ def test_delivery_receipt_comes_from_companion(environment):
     assert event["device_id"] == server.device
     eventually(lambda: visible("E2E receipt"))
     server.call("clear_notification", tag="e2e-receipt")
+
+
+def test_script_receipt_diagnostic(environment):
+    server, _phone = environment
+    result = server.call("test_phone", timeout=15)
+    (device,) = result["response"]["devices"]
+    assert device["device_id"] == server.device
+    assert device["received"] is True
+    assert 0 <= device["latency_ms"] <= 15000
+
+
+def test_android_16_live_update(environment):
+    if int(adb("shell", "getprop", "ro.build.version.sdk")) < 36:
+        pytest.skip("Live Updates require Android 16")
+    server, _phone = environment
+    server.call(
+        "notify_live_update",
+        title="E2E live",
+        message="Travelling",
+        tag="e2e-live",
+        current=4,
+        maximum=10,
+        critical_text="4 min",
+    )
+    record = eventually(lambda: notification_record("E2E live"))
+    assert_notification_flag(record, "ONGOING_EVENT", 0x2)
+    assert_notification_flag(record, "ONLY_ALERT_ONCE", 0x8)
+    assert re.search(r"android.progress=(?:Integer \()?4(?:\)|\s)", record)
+    server.call("clear_notification", tag="e2e-live")
+    eventually(lambda: not visible("E2E live"))
