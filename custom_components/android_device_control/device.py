@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -123,18 +123,14 @@ def validate_delivery_route(hass: HomeAssistant, target: AndroidTarget) -> bool:
     mobile = _mapping(hass.data.get(MOBILE_APP_DOMAIN))
     notify = mobile.get("notify")
     registered = getattr(notify, "registered_targets", None)
-    if isinstance(registered, Mapping):
-        registered_device = _mapping(mobile.get(DATA_DEVICES)).get(target.webhook_id)
-        if getattr(registered_device, "id", None) != target.device_id:
-            raise _validation_error(
-                "registration_missing", device_name=target.device_name
-            )
-        if (
-            target.notify_service
-            and registered.get(target.notify_service) == target.webhook_id
-        ):
-            return False
-    elif target.notify_service:
+    registered_device = _mapping(mobile.get(DATA_DEVICES)).get(target.webhook_id)
+    if getattr(registered_device, "id", None) != target.device_id:
+        raise _validation_error("registration_missing", device_name=target.device_name)
+    if (
+        isinstance(registered, Mapping)
+        and target.notify_service
+        and registered.get(target.notify_service) == target.webhook_id
+    ):
         return False
     if not callable(mobile_app_sender(hass)):
         raise _validation_error("notify_target_missing", device_name=target.device_name)
@@ -347,21 +343,29 @@ def inspect_mobile_app_device(hass: HomeAssistant, device_id: str) -> dict[str, 
     }
 
 
-def discover_android_devices(hass: HomeAssistant) -> list[dict[str, Any]]:
-    """Discover current Android Mobile App registrations without contacting them."""
+def android_registrations(
+    hass: HomeAssistant,
+) -> Iterator[tuple[str, Mapping[str, Any]]]:
+    """Iterate current Android registrations, skipping incomplete reload state."""
     mobile_data = _mapping(hass.data.get(MOBILE_APP_DOMAIN))
     registrations = _mapping(mobile_data.get(DATA_CONFIG_ENTRIES))
     devices = _mapping(mobile_data.get(DATA_DEVICES))
-    discovered = []
     for webhook_id, registry_device in devices.items():
-        entry = registrations.get(webhook_id)
+        data = _mapping(getattr(registrations.get(webhook_id), "data", None))
+        device_id = getattr(registry_device, "id", None)
         if (
-            entry is None
-            or str(_mapping(entry.data).get(ATTR_OS_NAME, "")).casefold() != "android"
-            or not isinstance(getattr(registry_device, "id", None), str)
+            isinstance(device_id, str)
+            and str(data.get(ATTR_OS_NAME, "")).casefold() == "android"
         ):
-            continue
-        discovered.append(inspect_mobile_app_device(hass, registry_device.id))
+            yield device_id, data
+
+
+def discover_android_devices(hass: HomeAssistant) -> list[dict[str, Any]]:
+    """Discover current Android Mobile App registrations without contacting them."""
+    discovered = [
+        inspect_mobile_app_device(hass, device_id)
+        for device_id, _ in android_registrations(hass)
+    ]
     return sorted(discovered, key=lambda item: item["device_name"].casefold())
 
 

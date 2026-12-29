@@ -30,6 +30,8 @@ from custom_components.android_device_control.device import AndroidTarget
 from custom_components.android_device_control.notifications import STORE_KEY
 from custom_components.android_device_control.services import async_unregister_services
 
+from .mobile_app import register_routes
+
 PHONE = AndroidTarget("phone", "Pixel", "webhook-phone", "mobile_app_phone")
 
 
@@ -111,6 +113,7 @@ def entry():
 @pytest.fixture
 async def server(tmp_path, monkeypatch):
     hass = HomeAssistant(str(tmp_path))
+    register_routes(hass, PHONE)
     calls = []
 
     async def notify(call):
@@ -456,6 +459,7 @@ async def test_percentages_use_per_phone_sensor_bounds_and_ignore_wrong_devices(
         "resolve_android_targets",
         lambda _hass, ids: [targets[i] for i in ids],
     )
+    register_routes(hass, *targets.values())
     ids = {f"hook-{key}_volume_music": f"sensor.renamed_{key}" for key in targets}
     entries = {
         entity: SimpleNamespace(

@@ -31,6 +31,9 @@ def hass() -> SimpleNamespace:
                     )
                 },
                 "devices": {"webhook-phone": phone},
+                "notify": SimpleNamespace(
+                    registered_targets={"mobile_app_pixel_9": "webhook-phone"}
+                ),
             }
         },
         services=services,
@@ -285,3 +288,16 @@ async def test_wear_capabilities_without_guessing_from_display_name(hass):
     assert hass.services.async_call.await_count == 2
     meta.update(device_name="Watch", app_version="2026.10.1-full (60001)")
     assert not device_module.resolve_android_target(hass, "phone").wear_os
+
+
+@pytest.mark.parametrize("missing", ["devices", "notify", "mobile_app"])
+async def test_restored_route_never_falls_back_to_unverified_service(hass, missing):
+    old = device_module.resolve_android_target(hass, "phone")
+    if missing == "mobile_app":
+        del hass.data[missing]
+    else:
+        del hass.data["mobile_app"][missing]
+    hass.services.async_call = AsyncMock()
+    with pytest.raises(ServiceValidationError):
+        await services._async_send(hass, old, {"message": "private"})
+    hass.services.async_call.assert_not_called()

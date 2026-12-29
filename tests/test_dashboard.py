@@ -46,7 +46,7 @@ async def test_dashboard_options_default_empty_and_reject_wear_devices(monkeypat
 
 
 @pytest.fixture
-async def configured(tmp_path, monkeypatch):
+async def configured(tmp_path, monkeypatch, mobile_app_helpers):
     hass = HomeAssistant(str(tmp_path))
     hass.config.skip_pip = True
     loader.async_setup(hass)
@@ -93,15 +93,9 @@ async def configured(tmp_path, monkeypatch):
         ),
         "local_push": {},
     }
-    # A pip-only HA lacks the optional cloud stack imported by mobile_app.
-    # Isolate its three lookups, keeping both registries and platforms real.
-    monkeypatch.setattr(
-        device,
-        "webhook_id_from_device_id",
-        lambda _, key: "webhook-phone" if key == phone.id else None,
-    )
-    monkeypatch.setattr(device, "supports_push", lambda _, key: key == "webhook-phone")
-    monkeypatch.setattr(device, "get_notify_service", lambda _, key: "mobile_app_phone")
+    # Execute the installed mobile_app lookup code without optional cloud imports.
+    for name in ("webhook_id_from_device_id", "supports_push", "get_notify_service"):
+        monkeypatch.setattr(device, name, getattr(mobile_app_helpers, name))
     calls = []
 
     async def notify(call):

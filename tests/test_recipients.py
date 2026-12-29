@@ -11,6 +11,7 @@ from custom_components.android_device_control import recipients, services
 from custom_components.android_device_control.const import DOMAIN
 from custom_components.android_device_control.device import AndroidTarget
 
+from .mobile_app import register_routes
 from .test_services import FakeBus, FakeServices
 
 
@@ -69,6 +70,7 @@ async def household(monkeypatch):
             is_state=lambda key, state: people[key].state == state,
         ),
     )
+    register_routes(hass, *services.resolve_android_targets(hass, list(devices)))
     services.async_register_services(hass)
     yield hass
     await services.async_unregister_services(hass)

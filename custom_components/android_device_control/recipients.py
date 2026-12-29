@@ -11,27 +11,17 @@ from homeassistant.core import HomeAssistant, State
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
-from .device import (
-    ATTR_OS_NAME,
-    DATA_CONFIG_ENTRIES,
-    DATA_DEVICES,
-    MOBILE_APP_DOMAIN,
-)
+from .device import MOBILE_APP_DOMAIN, android_registrations
 
 
 def _android_devices(hass: HomeAssistant) -> dict[str, tuple[str | None, str | None]]:
     """Index enabled Android registrations by HA device, area and owner."""
-    mobile = hass.data.get(MOBILE_APP_DOMAIN) or {}
-    entries = mobile.get(DATA_CONFIG_ENTRIES, {})
     registry = dr.async_get(hass)
     result = {}
-    for webhook, registered in mobile.get(DATA_DEVICES, {}).items():
-        entry = entries.get(webhook)
-        if not entry or str(entry.data.get(ATTR_OS_NAME, "")).casefold() != "android":
+    for device_id, data in android_registrations(hass):
+        if not (device := registry.async_get(device_id)) or device.disabled:
             continue
-        if not (device := registry.async_get(registered.id)) or device.disabled:
-            continue
-        result[device.id] = (device.area_id, entry.data.get("user_id"))
+        result[device.id] = (device.area_id, data.get("user_id"))
     return result
 
 

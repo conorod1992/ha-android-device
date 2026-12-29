@@ -13,6 +13,8 @@ from custom_components.android_device_control import services as services_module
 from custom_components.android_device_control.const import DOMAIN
 from custom_components.android_device_control.device import AndroidTarget
 
+from .mobile_app import register_routes
+
 
 class FakeServices:
     """Minimal action registry used by service tests."""
@@ -76,6 +78,7 @@ async def hass(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.setattr(
         services_module, "resolve_android_targets", lambda hass, ids: [target]
     )
+    register_routes(instance, target)
     services_module.async_register_services(instance)
     yield instance
     await services_module.async_remove_find_phone_manager(instance)
@@ -132,6 +135,7 @@ async def test_multi_device_confirmation_dispatch_uses_unique_tokens(
 ) -> None:
     first = AndroidTarget("ha-one", "One", "webhook-one", "mobile_app_one")
     second = AndroidTarget("ha-two", "Two", "webhook-two", "mobile_app_two")
+    register_routes(hass, first, second)
     monkeypatch.setattr(
         services_module,
         "resolve_android_targets",
@@ -832,6 +836,7 @@ async def test_find_phone_dispatches_to_each_device_independently(
         "tablet", "Pixel Tablet", "webhook-tablet", "mobile_app_pixel_tablet"
     )
     first = AndroidTarget("phone", "Pixel 9", "webhook-phone", "mobile_app_pixel_9")
+    register_routes(hass, first, second)
     monkeypatch.setattr(
         services_module, "resolve_android_targets", lambda _hass, _ids: [first, second]
     )

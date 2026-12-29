@@ -12,6 +12,8 @@ from custom_components.android_device_control import services as services_module
 from custom_components.android_device_control.const import DOMAIN
 from custom_components.android_device_control.device import AndroidTarget
 
+from .mobile_app import register_routes
+
 
 class FakeServices:
     """Minimal action registry with optional per-target transport failures."""
@@ -78,6 +80,13 @@ async def hass(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         services_module,
         "resolve_android_targets",
         lambda _hass, _ids: [phone],
+    )
+    register_routes(
+        instance,
+        phone,
+        AndroidTarget(
+            "tablet", "Pixel Tablet", "webhook-tablet", "mobile_app_pixel_tablet"
+        ),
     )
     services_module.async_register_services(instance)
     yield instance
