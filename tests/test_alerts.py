@@ -1,0 +1,176 @@
+"""Exercise restart, expiration, escalation and multi-device alert ownership."""
+
+import asyncio
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from custom_components.android_device_control import notifications
+from custom_components.android_device_control.const import (
+    EVENT_NOTIFICATION_ACKNOWLEDGED,
+    EVENT_NOTIFICATION_EXPIRED,
+)
+from custom_components.android_device_control.notifications import NotificationManager
+from custom_components.android_device_control.sessions import ResponseGroup
+
+from .test_notifications import (
+    FakeHass,
+    FakeStore,
+    Recorder,
+    ack_options,
+    instant_timeout,
+)
+from .test_session_lifecycle import PHONE, TABLET
+
+
+def answer(session):
+    return SimpleNamespace(data={"action": session.action_token})
+
+
+@pytest.mark.parametrize("clear", [False, True])
+async def test_expiry_is_terminal_but_retained_buttons_work(monkeypatch, clear):
+    monkeypatch.setattr(notifications.asyncio, "wait_for", instant_timeout)
+    hass, recorder, store = FakeHass(), Recorder(), FakeStore()
+    manager = NotificationManager(hass, recorder.send, store)
+    session = await manager.async_start_acknowledgement(
+        PHONE,
+        ack_options(
+            max_attempts=2,
+            clear_on_expiry=clear,
+            escalation_channel="Loud",
+            escalation_speech=True,
+            resume_after_restart=True,
+        ),
+    )
+    await session.task
+    messages = [body["message"] for _, body in recorder.calls]
+    assert messages == ["Check the door", "Check the door", "TTS"] + (
+        ["clear_notification"] if clear else []
+    )
+    assert recorder.calls[0][1]["data"]["channel"] == "Important"
+    assert recorder.calls[1][1]["data"]["channel"] == "Loud"
+    assert recorder.calls[2][1]["data"]["media_stream"] == "alarm_stream_max"
+    assert "Check the door" not in json.dumps(store.data)
+    assert hass.bus.fired == [
+        (
+            EVENT_NOTIFICATION_EXPIRED,
+            {
+                "reason": "attempts_exhausted",
+                "device_id": "phone",
+                "attempts": 2,
+                "session_id": session.session_id,
+                "tag": "door",
+            },
+        )
+    ]
+    await manager._async_handle_action(answer(session))
+    await manager._async_handle_action(answer(session))
+    assert len(hass.bus.fired) == (1 if clear else 2)
+    if not clear:
+        assert hass.bus.fired[-1][0] == EVENT_NOTIFICATION_ACKNOWLEDGED
+    assert recorder.calls[-1][1]["message"] == "clear_notification"
+    assert not store.data["acknowledgements"]
+    await manager.async_shutdown()
+
+
+async def test_metadata_only_reload_and_reuse_never_clear_new_owner():
+    hass, recorder, store = FakeHass(), Recorder(), FakeStore()
+    manager = NotificationManager(hass, recorder.send, store)
+    alert = await manager.async_start_acknowledgement(PHONE, ack_options())
+    assert alert.options.message not in json.dumps(store.data)
+    await manager.async_shutdown()
+    for _ in range(2):
+        manager = NotificationManager(hass, recorder.send, store)
+        await manager._async_ensure_loaded()
+        assert alert.action_token in manager.stale_acknowledgements
+        await manager.async_shutdown()
+    assert [name for name, _ in hass.bus.fired] == [EVENT_NOTIFICATION_EXPIRED]
+    manager = NotificationManager(hass, recorder.send, store)
+    await manager.async_send_notification(
+        PHONE, {"message": "Replacement", "data": {"tag": "door"}}
+    )
+    await manager._async_handle_action(answer(alert))
+    assert [call["message"] for _, call in recorder.calls] == [
+        "Check the door",
+        "Replacement",
+    ]
+    assert not store.data["acknowledgements"]
+    await manager.async_shutdown()
+
+
+@pytest.mark.parametrize("elapsed", [1, 130, 360])
+async def test_restart_skips_missed_intervals_and_keeps_deadline(monkeypatch, elapsed):
+    hass, recorder, store = FakeHass(), Recorder(), FakeStore()
+    first = NotificationManager(hass, recorder.send, store)
+    session = await first.async_start_acknowledgement(
+        PHONE,
+        ack_options(repeat_interval=60, max_attempts=5, resume_after_restart=True),
+    )
+    await first.async_shutdown()
+    assert session.options.message in json.dumps(store.data)
+    monkeypatch.setattr(
+        notifications.time, "time", lambda: session.created_at + elapsed
+    )
+    restarted = NotificationManager(hass, recorder.send, store)
+    try:
+        await restarted._async_ensure_loaded()
+        for _ in range(6):
+            await asyncio.sleep(0)
+        if elapsed >= 300:
+            assert hass.bus.fired[0][1]["reason"] == "deadline_reached"
+            assert len(recorder.calls) == 1
+            assert not restarted.acknowledgements
+        else:
+            current = restarted.acknowledgements[session.key]
+            assert current.session_id == session.session_id
+            assert current.action_token == session.action_token
+            assert current.next_slot == (3 if elapsed >= 120 else 1)
+            assert len(recorder.calls) == (2 if elapsed >= 120 else 1)
+            assert not hass.bus.fired
+            await restarted._async_handle_action(answer(session))
+            assert not store.data["acknowledgements"]
+    finally:
+        await restarted.async_shutdown()
+
+
+@pytest.mark.parametrize("reload", [False, True])
+async def test_first_acknowledgement_wins_across_devices(reload):
+    hass, recorder, store = FakeHass(), Recorder(), FakeStore()
+    manager = NotificationManager(hass, recorder.send, store)
+    options = ack_options(group=ResponseGroup(), resume_after_restart=True)
+    sessions = await asyncio.gather(
+        *(manager.async_start_acknowledgement(t, options) for t in (PHONE, TABLET))
+    )
+    if reload:
+        await manager.async_shutdown()
+        manager = NotificationManager(hass, recorder.send, store)
+        await manager._async_ensure_loaded()
+    try:
+        await asyncio.gather(
+            *(manager._async_handle_action(answer(s)) for s in sessions)
+        )
+        assert not manager.acknowledgements
+        assert not store.data["acknowledgements"]
+        assert [name for name, _ in hass.bus.fired] == [EVENT_NOTIFICATION_ACKNOWLEDGED]
+        assert hass.bus.fired[0][1]["group_id"] == options.group.group_id
+        assert {
+            t for t, body in recorder.calls if body["message"] == "clear_notification"
+        } == {PHONE, TABLET}
+    finally:
+        await manager.async_shutdown()
+
+
+async def test_bad_resume_schedule_cannot_start_tasks():
+    store = FakeStore()
+    manager = NotificationManager(FakeHass(), Recorder().send, store)
+    await manager.async_start_acknowledgement(
+        PHONE, ack_options(resume_after_restart=True)
+    )
+    await manager.async_shutdown()
+    store.data["acknowledgements"][0]["resume"]["repeat_interval"] = 0
+    restored = NotificationManager(FakeHass(), Recorder().send, store)
+    await restored._async_ensure_loaded()
+    assert not restored.acknowledgements
+    assert not store.data["acknowledgements"]
+    await restored.async_shutdown()

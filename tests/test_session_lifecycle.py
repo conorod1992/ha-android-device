@@ -503,6 +503,8 @@ async def test_restored_acknowledgement_expires_during_uptime(monkeypatch, resou
     restarted = NotificationManager(hass, Recorder().send, store)
     managers.append(restarted)
     await restarted._async_ensure_loaded()
+    assert hass.bus.fired[-1][1]["reason"] == "restart"
+    hass.bus.fired.clear()
     monkeypatch.setattr(
         notify_module.time,
         "time",

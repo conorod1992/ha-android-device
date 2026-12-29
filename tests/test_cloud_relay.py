@@ -16,9 +16,11 @@ from custom_components.android_device_control.const import (
 )
 from custom_components.android_device_control.device import AndroidTarget
 from custom_components.android_device_control.find_phone import FindPhoneManager
+from custom_components.android_device_control.notification_payloads import (
+    notification_payload,
+)
 from custom_components.android_device_control.notifications import (
     NotificationManager,
-    notification_payload,
 )
 
 from .test_find_phone import options

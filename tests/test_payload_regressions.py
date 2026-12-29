@@ -14,7 +14,7 @@ from custom_components.android_device_control.intents import (
     email_payload,
     serialize_extras,
 )
-from custom_components.android_device_control.notifications import (
+from custom_components.android_device_control.notification_payloads import (
     progress_notification_payload,
 )
 

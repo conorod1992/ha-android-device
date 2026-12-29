@@ -5,7 +5,7 @@ from pathlib import Path
 
 from homeassistant.util.yaml import load_yaml
 
-from custom_components.android_device_control.notifications import (
+from custom_components.android_device_control.notification_payloads import (
     live_update_payload,
     progress_notification_payload,
 )

@@ -12,6 +12,7 @@ from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.android_device_control import (
+    async_remove_entry,
     async_setup_entry,
     async_unload_entry,
 )
@@ -255,3 +256,25 @@ async def test_prompt_survives_real_storage_and_entry_reload(server, tmp_path):
     assert events[0].data["action_id"] == "yes"
     assert events[0].data["device_id"] == PHONE.device_id
     assert events[0].context is context
+
+
+async def test_session_store_removed_only_on_entry_deletion(server, tmp_path):
+    hass, _calls = server
+    config = entry()
+    await async_setup_entry(hass, config)
+    await hass.services.async_call(
+        DOMAIN,
+        "notify_until_acknowledged",
+        {
+            "device_id": "phone",
+            "title": "Test",
+            "message": "Private alert",
+            "resume_after_restart": True,
+        },
+        blocking=True,
+    )
+    path = tmp_path / ".storage" / STORE_KEY
+    await async_unload_entry(hass, config)
+    assert "Private alert" in path.read_text(encoding="utf-8")
+    await async_remove_entry(hass, config)
+    assert not path.exists()

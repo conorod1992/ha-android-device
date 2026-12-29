@@ -1,0 +1,283 @@
+"""Persist bounded action identities and explicitly opted-in alert content."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+from dataclasses import dataclass, field
+from typing import Any
+from uuid import uuid4
+
+from .const import (
+    ACK_NOTIFICATION_ACTION_PREFIX,
+    MAX_ACK_ATTEMPTS,
+    MAX_ACK_REPEAT_INTERVAL,
+    MIN_ACK_REPEAT_INTERVAL,
+)
+from .device import AndroidTarget
+
+
+@dataclass(slots=True, eq=False)
+class ResponseGroup:
+    """Shared across one request. A winner claims it before yielding control."""
+
+    group_id: str = field(default_factory=lambda: uuid4().hex)
+    winner: str | None = None
+
+    def claim(self, session_id: str) -> bool:
+        """Accept exactly one answer, even with multiple concurrent targets."""
+        if self.winner is not None:
+            return False
+        self.winner = session_id
+        return True
+
+
+def restore_group(
+    item: dict[str, Any], groups: dict[str, ResponseGroup]
+) -> ResponseGroup | None:
+    """Reconnect group members across a reload."""
+    key = item.get("group_id")
+    if key is None:
+        return None
+    if not isinstance(key, str) or not key:
+        raise ValueError("Invalid response group")
+    return groups.setdefault(key, ResponseGroup(key))
+
+
+@dataclass(frozen=True, slots=True)
+class PromptSession:
+    """Lookup information for one actionable notification."""
+
+    session_id: str
+    target: AndroidTarget
+    tag: str | None
+    actions_by_token: dict[str, str]
+    created_at: float
+
+
+@dataclass(frozen=True, slots=True)
+class ConfirmationSession:
+    """Minimal correlation metadata for one Companion receipt confirmation."""
+
+    session_id: str
+    target: AndroidTarget
+    tag: str | None
+    created_at: float
+
+
+@dataclass(frozen=True, slots=True)
+class AcknowledgementOptions:
+    """Validated options for a managed notification."""
+
+    title: str
+    message: str
+    tag: str
+    channel: str
+    acknowledgement_label: str
+    repeat_interval: float
+    max_attempts: int
+    clear_on_expiry: bool = False
+    resume_after_restart: bool = False
+    escalation_channel: str | None = None
+    escalation_speech: bool = False
+    group: ResponseGroup | None = None
+
+
+@dataclass(slots=True)
+class AcknowledgementSession:
+    """Runtime state for one device/tag acknowledgement session."""
+
+    target: AndroidTarget
+    session_id: str
+    action_token: str
+    options: AcknowledgementOptions
+    stop_event: asyncio.Event
+    task: asyncio.Task[None] | None = None
+    attempts_sent: int = 0
+    created_at: float = 0
+    next_slot: int = 1
+
+    @property
+    def key(self) -> tuple[str, str]:
+        """Return the replacement key for this session."""
+        return (self.target.device_id, self.options.tag)
+
+
+@dataclass(frozen=True, slots=True)
+class StaleAcknowledgement:
+    """Late action token without permission to repeat or clear at startup."""
+
+    target: AndroidTarget
+    session_id: str
+    action_token: str
+    tag: str
+    attempts_sent: int
+    created_at: float
+    group: ResponseGroup | None = None
+    restored: bool = True
+
+    @property
+    def key(self) -> tuple[str, str]:
+        """Identify the tag owner on a single phone."""
+        return (self.target.device_id, self.tag)
+
+    @classmethod
+    def from_session(cls, session: AcknowledgementSession) -> StaleAcknowledgement:
+        """Drop private content and keep the last acknowledgement actionable."""
+        return cls(
+            session.target,
+            session.session_id,
+            session.action_token,
+            session.options.tag,
+            session.attempts_sent,
+            session.created_at,
+            session.options.group,
+            restored=False,
+        )
+
+
+def target_to_dict(target: AndroidTarget) -> dict[str, Any]:
+    """Serialize the stable routing fields needed for restart reconciliation."""
+    return {
+        "device_id": target.device_id,
+        "device_name": target.device_name,
+        "webhook_id": target.webhook_id,
+        "notify_service": target.notify_service,
+        "wear_os": target.wear_os,
+    }
+
+
+def target_from_dict(data: dict[str, Any]) -> AndroidTarget:
+    """Validate a persisted Android target."""
+    values = {key: data[key] for key in ("device_id", "device_name", "webhook_id")}
+    if not all(isinstance(value, str) and value for value in values.values()):
+        raise ValueError("Invalid persisted Android target")
+    service = data["notify_service"]
+    if service is not None and (
+        not isinstance(service, str) or not service.startswith("mobile_app_")
+    ):
+        raise ValueError("Invalid persisted Mobile App service")
+    return AndroidTarget(
+        **values, notify_service=service, wear_os=data.get("wear_os") is True
+    )
+
+
+def prompt_to_dict(session: PromptSession) -> dict[str, Any]:
+    """Store prompt metadata without storing questions or answers."""
+    return {
+        "session_id": session.session_id,
+        "target": target_to_dict(session.target),
+        "tag": session.tag,
+        "actions_by_token": session.actions_by_token,
+        "created_at": session.created_at,
+    }
+
+
+def confirmation_to_dict(session: ConfirmationSession) -> dict[str, Any]:
+    """Keep enough information to route late receipts."""
+    return {
+        "session_id": session.session_id,
+        "target": target_to_dict(session.target),
+        "tag": session.tag,
+        "created_at": session.created_at,
+    }
+
+
+def ack_to_dict(session: AcknowledgementSession) -> dict[str, Any]:
+    """Keep title and message only while resumption is explicitly enabled."""
+    data = stale_ack_to_dict(StaleAcknowledgement.from_session(session))
+    data["active"] = True
+    options = session.options
+    if options.resume_after_restart:
+        data["resume"] = {
+            "title": options.title,
+            "message": options.message,
+            "channel": options.channel,
+            "acknowledgement_label": options.acknowledgement_label,
+            "repeat_interval": options.repeat_interval,
+            "max_attempts": options.max_attempts,
+            "clear_on_expiry": options.clear_on_expiry,
+            "escalation_channel": options.escalation_channel,
+            "escalation_speech": options.escalation_speech,
+            "next_slot": session.next_slot,
+        }
+    return data
+
+
+def stale_ack_to_dict(stale: StaleAcknowledgement) -> dict[str, Any]:
+    """No cleanup is scheduled from a late-action record."""
+    return {
+        "target": target_to_dict(stale.target),
+        "session_id": stale.session_id,
+        "action_token": stale.action_token,
+        "tag": stale.tag,
+        "attempts_sent": stale.attempts_sent,
+        "created_at": stale.created_at,
+        "group_id": stale.group.group_id if stale.group else None,
+    }
+
+
+def _string(item: dict[str, Any], key: str) -> str:
+    value = item[key]
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Expected nonempty string")
+    return value
+
+
+def restore_acknowledgement(
+    item: dict[str, Any], groups: dict[str, ResponseGroup], cutoff: float
+) -> AcknowledgementSession | StaleAcknowledgement:
+    """Discard damaged or expired sessions before scheduling any work."""
+    stale = StaleAcknowledgement(
+        target=target_from_dict(item["target"]),
+        session_id=_string(item, "session_id"),
+        action_token=_string(item, "action_token"),
+        tag=_string(item, "tag"),
+        attempts_sent=int(item["attempts_sent"]),
+        created_at=float(item["created_at"]),
+        group=restore_group(item, groups),
+    )
+    if (
+        not math.isfinite(stale.created_at)
+        or stale.created_at < cutoff
+        or not 1 <= stale.attempts_sent <= MAX_ACK_ATTEMPTS
+        or not stale.action_token.startswith(ACK_NOTIFICATION_ACTION_PREFIX)
+    ):
+        raise ValueError("Invalid acknowledgement metadata")
+    if item.get("active") is not True or not isinstance(item.get("resume"), dict):
+        return stale
+    data = item["resume"]
+    interval = float(data["repeat_interval"])
+    limit = int(data["max_attempts"])
+    slot = int(data["next_slot"])
+    if not (
+        MIN_ACK_REPEAT_INTERVAL <= interval <= MAX_ACK_REPEAT_INTERVAL
+        and stale.attempts_sent <= slot <= limit <= MAX_ACK_ATTEMPTS
+    ):
+        raise ValueError("Invalid saved alert schedule")
+    options = AcknowledgementOptions(
+        title=_string(data, "title"),
+        message=_string(data, "message"),
+        tag=stale.tag,
+        channel=_string(data, "channel"),
+        acknowledgement_label=_string(data, "acknowledgement_label"),
+        repeat_interval=interval,
+        max_attempts=limit,
+        resume_after_restart=True,
+        clear_on_expiry=data.get("clear_on_expiry") is True,
+        escalation_channel=_string(data, "escalation_channel")
+        if data.get("escalation_channel")
+        else None,
+        escalation_speech=data.get("escalation_speech") is True,
+        group=stale.group,
+    )
+    return AcknowledgementSession(
+        target=stale.target,
+        session_id=stale.session_id,
+        action_token=stale.action_token,
+        options=options,
+        stop_event=asyncio.Event(),
+        attempts_sent=stale.attempts_sent,
+        created_at=stale.created_at,
+        next_slot=slot,
+    )

@@ -818,6 +818,9 @@ notify_until_acknowledged:
       default: android_device_control_acknowledgement
       selector:
         text:
+    first_response_wins: &first_response_field
+      default: false
+      selector: {boolean: {}}
     acknowledgement_label:
       default: Acknowledge
       selector:
@@ -825,6 +828,10 @@ notify_until_acknowledged:
     repeat_options:
       collapsed: true
       fields:
+        clear_on_expiry: {default: false, selector: {boolean: {}}}
+        resume_after_restart: {default: false, selector: {boolean: {}}}
+        escalation_channel: {selector: {text: {}}}
+        escalation_speech: {default: false, selector: {boolean: {}}}
         channel:
           default: Important
           selector:

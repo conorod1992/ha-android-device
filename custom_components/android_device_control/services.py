@@ -77,11 +77,8 @@ from .intents import (
     sms_payload,
     web_search_payload,
 )
-from .notifications import (
-    AcknowledgementOptions,
+from .notification_payloads import (
     action_id_string,
-    async_remove_notification_manager,
-    get_notification_manager,
     image_notification_payload,
     live_update_payload,
     notification_payload,
@@ -89,7 +86,13 @@ from .notifications import (
     progress_notification_payload,
     validate_actions,
 )
+from .notifications import (
+    AcknowledgementOptions,
+    async_remove_notification_manager,
+    get_notification_manager,
+)
 from .runtime import DISPATCH_CONTEXT
+from .sessions import ResponseGroup
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -386,10 +389,15 @@ async def _async_dispatch_with_response(
     targets: list[AndroidTarget],
     notify_payload: dict[str, Any],
     resolution_failures: list[dict[str, Any]] | None = None,
+    *,
+    notification: bool = False,
 ) -> dict[str, Any]:
     """Dispatch to every target and describe dispatch, never device execution."""
+    sender = partial(_async_send, hass)
+    if notification:
+        sender = get_notification_manager(hass, sender).async_send_notification
     results = await asyncio.gather(
-        *(_async_send(hass, target, notify_payload) for target in targets),
+        *(sender(target, notify_payload) for target in targets),
         return_exceptions=True,
     )
     response = list(resolution_failures or [])
@@ -461,6 +469,7 @@ async def _async_notification(hass: HomeAssistant, call: ServiceCall) -> dict[st
         targets,
         notify_payload,
         resolution_failures,
+        notification=True,
     )
 
 
@@ -525,12 +534,21 @@ async def _async_notify_until_acknowledged(
     """Start one bounded managed session per selected Android device."""
     data = dict(call.data)
     targets, devices = _resolve_targets_independently(hass, data.pop(ATTR_DEVICE_ID))
+    if data["max_attempts"] == MIN_ACK_ATTEMPTS and (
+        data.get("escalation_channel") or data["escalation_speech"]
+    ):
+        raise vol.Invalid("Escalation requires at least two attempts")
     options = AcknowledgementOptions(
         title=data["title"],
         message=data["message"],
         tag=data["tag"],
         channel=data["channel"],
         acknowledgement_label=data["acknowledgement_label"],
+        clear_on_expiry=data["clear_on_expiry"],
+        resume_after_restart=data["resume_after_restart"],
+        escalation_channel=data.get("escalation_channel"),
+        escalation_speech=data["escalation_speech"],
+        group=ResponseGroup() if data["first_response_wins"] else None,
         repeat_interval=data["repeat_interval"].total_seconds(),
         max_attempts=data["max_attempts"],
     )
@@ -549,6 +567,8 @@ async def _async_notify_until_acknowledged(
             item["error"] = str(result)
         else:
             item.update({"session_id": result.session_id, "attempt": 1})
+            if options.group:
+                item["group_id"] = options.group.group_id
         devices.append(item)
     if not any(item["dispatched"] for item in devices):
         raise HomeAssistantError(
@@ -597,8 +617,11 @@ async def _async_handle(
     except vol.Invalid as err:
         raise ServiceValidationError(str(err)) from err
 
+    sender = partial(_async_send, hass)
+    if notify_payload["message"] == "clear_notification":
+        sender = get_notification_manager(hass, sender).async_send_notification
     results = await asyncio.gather(
-        *(_async_send(hass, target, notify_payload) for target in targets),
+        *(sender(target, notify_payload) for target in targets),
         return_exceptions=True,
     )
     dispatch_failures = _result_failures(targets, results)
@@ -884,6 +907,11 @@ def _register_notification_services(hass: HomeAssistant) -> None:
                 vol.Required("title"): _non_empty,
                 vol.Required("message"): _non_empty,
                 vol.Optional("tag", default=DEFAULT_ACK_NOTIFICATION_TAG): _non_empty,
+                vol.Optional("resume_after_restart", default=False): cv.boolean,
+                vol.Optional("clear_on_expiry", default=False): cv.boolean,
+                vol.Optional("first_response_wins", default=False): cv.boolean,
+                vol.Optional("escalation_channel"): _non_empty,
+                vol.Optional("escalation_speech", default=False): cv.boolean,
                 vol.Optional(
                     "channel", default=DEFAULT_ACK_NOTIFICATION_CHANNEL
                 ): _non_empty,
