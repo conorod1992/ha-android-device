@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
 
+from .commands import RESERVED_NOTIFICATION_MESSAGES
 from .const import (
     ACK_NOTIFICATION_ACTION_PREFIX,
     MAX_ACK_ATTEMPTS,
@@ -272,6 +273,11 @@ def restore_acknowledgement(
     if item.get("active") is not True or not isinstance(item.get("resume"), dict):
         return stale
     data = item["resume"]
+    # Older builds accepted command text. Keep the late button and report
+    # a restart interruption, but never replay the command as an alert.
+    message = _string(data, "message")
+    if message.strip() in RESERVED_NOTIFICATION_MESSAGES:
+        return stale
     interval = float(data["repeat_interval"])
     limit = int(data["max_attempts"])
     slot = int(data["next_slot"])
@@ -282,7 +288,7 @@ def restore_acknowledgement(
         raise ValueError("Invalid saved alert schedule")
     options = AcknowledgementOptions(
         title=_string(data, "title"),
-        message=_string(data, "message"),
+        message=message,
         tag=stale.tag,
         channel=_string(data, "channel"),
         acknowledgement_label=_string(data, "acknowledgement_label"),

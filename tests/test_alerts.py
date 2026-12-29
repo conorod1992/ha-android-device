@@ -229,3 +229,27 @@ async def test_startup_retries_without_another_service_call():
         assert len(recorder.calls) == 1
     finally:
         await restored.async_shutdown()
+
+
+async def test_saved_command_text_is_interrupted_without_replay():
+    hass, recorder, store = FakeHass(), Recorder(), FakeStore()
+    manager = NotificationManager(hass, recorder.send, store)
+    alert = await manager.async_start_acknowledgement(
+        PHONE, ack_options(resume_after_restart=True)
+    )
+    await manager.async_shutdown()
+    store.data["acknowledgements"][0]["resume"]["message"] = "remove_channel"
+    recorder.calls.clear()
+    restored = NotificationManager(hass, recorder.send, store)
+    try:
+        await restored._async_ensure_loaded()
+        assert not restored.acknowledgements
+        assert not recorder.calls
+        assert "resume" not in store.data["acknowledgements"][0]
+        assert [event for event, _ in hass.bus.fired] == [EVENT_NOTIFICATION_EXPIRED]
+        assert hass.bus.fired[0][1]["reason"] == "restart"
+        await restored._async_handle_action(answer(alert))
+        assert hass.bus.fired[-1][0] == EVENT_NOTIFICATION_ACKNOWLEDGED
+        assert [body["message"] for _, body in recorder.calls] == ["clear_notification"]
+    finally:
+        await restored.async_shutdown()

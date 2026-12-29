@@ -9,6 +9,7 @@ Upgrade in place. Keep your existing Mobile App registrations and Android Device
 | `notify_until_acknowledged` | Decide whether an unanswered alert should remain visible. Add `clear_on_expiry: true` for removal when the schedule expires. A reload no longer clears alerts at startup. |
 | Alerts that need to survive a restart | Enable `resume_after_restart: true` on **new** alerts. Older sessions lack the message and schedule required for resumption. |
 | Progress and Live Updates | The default is `alert_once: true`. Set it to `false` to request repeated alerts. Use a stable tag. |
+| Messages from templates | Add a label if the entire message could be a Companion command name. For example, use `Status: {{ value }}`. A saved alert with reserved command text is interrupted on restart and emits expiry reason `restart`. |
 | Shared tags | Give unrelated alerts and questions unique tags per device. A successful same-tag replacement or clear invalidates older controls and stops managed repeats. |
 | `ask_text` | Default one-shot prompts now request removal after a reply. Enable `allow_multiple_replies` to handle each subsequent text. |
 | `prompt.actions` or `ask_choice` IDs | Write `id: "yes"` and `id: "no"`. Also quote `"on"` and `"off"`. YAML booleans in ID fields are rejected. |

@@ -1156,3 +1156,48 @@ async def test_missing_volume_sensor_explains_absolute_alternative(hass, monkeyp
         await call_action(hass, "set_volume", {"stream": "media", "percentage": 50})
     assert err.value.translation_key == "volume_sensor_unavailable"
     assert not hass.services.calls
+
+
+@pytest.mark.parametrize(
+    ("service", "extra"),
+    [
+        ("notify", {}),
+        ("notify_urgent", {}),
+        ("notify_image", {"image": "/local/photo.png"}),
+        ("notify_progress", {"tag": "build", "indeterminate": True}),
+        ("notify_live_update", {"tag": "build"}),
+        ("prompt", {"actions": [{"id": "ok", "title": "OK"}]}),
+        ("ask_yes_no", {}),
+        ("ask_text", {}),
+        ("ask_choice", {"choices": [{"id": "ok", "title": "OK"}]}),
+        ("ask_and_wait", {}),
+        ("notify_until_acknowledged", {}),
+    ],
+)
+def test_display_actions_reject_only_exact_command_messages(hass, service, extra):
+    schema = hass.services.schemas[service]
+    fields = {"device_id": "phone", "title": "Status", **extra}
+    for message in (
+        "  command_screen_on  ",
+        "request_location_update",
+        "TTS",
+        "command_stop_tts",
+        "command_update_sensors",
+    ):
+        with pytest.raises(vol.Invalid, match="reserved Companion command"):
+            schema({**fields, "message": message})
+    for message in (
+        "command_screen_on failed",
+        "Status: remove_channel",
+        "tts",
+        "command_failed",
+    ):
+        assert schema({**fields, "message": message})["message"] == message
+
+
+async def test_intentional_commands_and_spoken_text_still_work(hass):
+    result = await call_action(hass, "send_command", {"command": "command_screen_on"})
+    assert result["message"] == "command_screen_on"
+    result = await call_action(hass, "speak", {"message": "clear_notification"})
+    assert result["message"] == "TTS"
+    assert result["data"]["tts_text"] == "clear_notification"

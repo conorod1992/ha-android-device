@@ -28,6 +28,7 @@ from .commands import (
     IMMEDIATE_DELIVERY,
     MEDIA_COMMANDS,
     PERSISTENT_MODES,
+    RESERVED_NOTIFICATION_MESSAGES,
     RINGER_MODES,
     TTS_PLAYBACK_MODES,
     VOLUME_STREAMS,
@@ -147,6 +148,17 @@ def _non_empty(value: Any) -> str:
     if not result:
         raise vol.Invalid("Value must not be empty")
     return result
+
+
+def _notification_message(value: Any) -> str:
+    """Keep display text separate from Companion's command protocol."""
+    message = _non_empty(value)
+    if message in RESERVED_NOTIFICATION_MESSAGES:
+        raise vol.Invalid(
+            "Message is a reserved Companion command. Add descriptive text "
+            "or use the dedicated action."
+        )
+    return message
 
 
 def _live_update_tag(value: Any) -> str:
@@ -962,7 +974,7 @@ def _register_notification_services(hass: HomeAssistant) -> None:
     }
     common_fields = presentation_fields | {
         vol.Optional("title", default=""): cv.string,
-        vol.Required("message"): _non_empty,
+        vol.Required("message"): _notification_message,
         vol.Optional("tag"): _non_empty,
     }
     _register_action(
@@ -974,7 +986,7 @@ def _register_notification_services(hass: HomeAssistant) -> None:
     )
     urgent_fields = appearance | {
         vol.Optional("title", default=""): cv.string,
-        vol.Required("message"): _non_empty,
+        vol.Required("message"): _notification_message,
         vol.Optional("tag"): _non_empty,
         vol.Optional("channel", default="Urgent"): _non_empty,
         vol.Optional("importance", default="high"): vol.In({"default", "high", "max"}),
@@ -1000,7 +1012,7 @@ def _register_notification_services(hass: HomeAssistant) -> None:
         schema=_recipient_schema(
             {
                 vol.Required("title"): _non_empty,
-                vol.Required("message"): _non_empty,
+                vol.Required("message"): _notification_message,
                 vol.Optional("tag"): _non_empty,
                 vol.Optional("answer_type", default="yes_no"): vol.In(
                     {"yes_no", "text", "choice"}
@@ -1020,7 +1032,7 @@ def _register_notification_services(hass: HomeAssistant) -> None:
     prompt_base = presentation_fields | {
         vol.Optional("first_response_wins", default=False): cv.boolean,
         vol.Required("title"): _non_empty,
-        vol.Required("message"): _non_empty,
+        vol.Required("message"): _notification_message,
         vol.Optional("tag"): _non_empty,
         vol.Optional("require_unlock", default=False): cv.boolean,
     }
@@ -1063,7 +1075,7 @@ def _register_notification_services(hass: HomeAssistant) -> None:
         )
     progress_fields = presentation_fields | {
         vol.Optional("title", default=""): cv.string,
-        vol.Required("message"): _non_empty,
+        vol.Required("message"): _notification_message,
         vol.Required("tag"): _non_empty,
         vol.Optional("current"): vol.Coerce(int),
         vol.Optional("maximum"): vol.Coerce(int),
@@ -1071,13 +1083,13 @@ def _register_notification_services(hass: HomeAssistant) -> None:
     }
     image_fields = presentation_fields | {
         vol.Optional("title", default=""): cv.string,
-        vol.Required("message"): _non_empty,
+        vol.Required("message"): _notification_message,
         vol.Optional("tag"): _non_empty,
         vol.Required("image"): _non_empty,
     }
     live_fields = presentation_fields | {
         vol.Required("title"): _non_empty,
-        vol.Required("message"): _non_empty,
+        vol.Required("message"): _notification_message,
         vol.Required("tag"): _live_update_tag,
         vol.Optional("current"): vol.Coerce(int),
         vol.Optional("maximum"): vol.Coerce(int),
@@ -1102,7 +1114,7 @@ def _register_notification_services(hass: HomeAssistant) -> None:
         schema=_recipient_schema(
             {
                 vol.Required("title"): _non_empty,
-                vol.Required("message"): _non_empty,
+                vol.Required("message"): _notification_message,
                 vol.Optional("tag", default=DEFAULT_ACK_NOTIFICATION_TAG): _non_empty,
                 vol.Optional("resume_after_restart", default=False): cv.boolean,
                 vol.Optional("clear_on_expiry", default=False): cv.boolean,

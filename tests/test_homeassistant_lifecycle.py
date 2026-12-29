@@ -754,3 +754,25 @@ async def test_failed_load_preserves_existing_file_and_retries(
         assert len(json.loads(path.read_text())["data"]["acknowledgements"]) == 2
     finally:
         await manager.async_shutdown()
+
+
+@pytest.mark.parametrize(
+    "service", ["notify", "ask_yes_no", "notify_until_acknowledged"]
+)
+@pytest.mark.parametrize("message", ["clear_notification", "remove_channel"])
+async def test_plain_text_does_not_dispatch_commands(server, service, message):
+    hass, calls = server
+    await async_setup_entry(hass, entry())
+    data = {
+        "device_id": "phone",
+        "title": "Status",
+        "message": message,
+        "channel": "Important",
+        "tag": "door",
+    }
+    with pytest.raises(vol.Invalid, match="reserved Companion command"):
+        await hass.services.async_call(DOMAIN, service, data, blocking=True)
+    assert not calls
+    manager = hass.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
+    assert not manager.acknowledgements
+    assert not manager.prompts

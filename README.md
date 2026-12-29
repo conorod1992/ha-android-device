@@ -360,6 +360,8 @@ Where supported, **Confirm delivery** requests a receipt. The `android_device_co
 
 Expand **Appearance, timing and extra data** for tap destinations (`click_action`), `group`, `color`, `icon`, `persistent`, `alert_once` and a `countdown`. Supply a tag for a persistent notification. A countdown sets a relative `when` and `chronometer` automatically. Alternatively supply `when` in Unix seconds, or use `when_relative: true` for a signed offset in seconds. `timeout` on an ordinary notification controls dismissal in seconds.
 
+Companion treats certain exact messages as commands. Notifications, questions and repeating alerts reject reserved messages such as `clear_notification`, `remove_channel`, `request_location_update`, `TTS` and `command_screen_on`. When displaying a templated value, add a label such as `Status: {{ value }}`. Use the dedicated action to send a command.
+
 Additional Companion fields go in the nested `data` object. Typed options take precedence. The integration reserves fields used for routing, commands, actions, confirmations, tags and managed progress. Cloud push strips unrecognized keys. For `importance: low` or `min`, choose a dedicated channel to protect the shared General channel.
 
 **Show in Android Auto** requests Companion’s `car_ui` behavior. On Android 12+, **Require device unlock** sets `authenticationRequired` for a button. This is a device UI safeguard. Use `prompt.actions` for an advanced list of buttons. Existing `ask_choice.choices` YAML takes precedence over the friendly label and ID fields.

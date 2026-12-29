@@ -87,6 +87,33 @@ RAW_EXACT_MESSAGES = {
     "remove_channel",
 }
 
+# Companion dispatches by the exact message, even when the caller supplied a
+# title or notification buttons. Keep this in sync with MessagingManager.
+RESERVED_NOTIFICATION_MESSAGES = frozenset(
+    {
+        *RAW_EXACT_MESSAGES,
+        *BACKGROUND_COMMANDS,
+        "TTS",
+        "command_activity",
+        "command_app_lock",
+        "command_auto_screen_brightness",
+        "command_bluetooth",
+        "command_broadcast_intent",
+        "command_dnd",
+        "command_flashlight",
+        "command_launch_app",
+        "command_media",
+        "command_ringer_mode",
+        "command_screen_brightness_level",
+        "command_screen_off_timeout",
+        "command_screen_on",
+        "command_stop_tts",
+        "command_volume_level",
+        "command_wake_word_detection",
+        "command_webview",
+    }
+)
+
 ALARM_ACTION_SET = "android.intent.action.SET_ALARM"
 ALARM_ACTION_DISMISS = "android.intent.action.DISMISS_ALARM"
 ALARM_ACTION_SNOOZE = "android.intent.action.SNOOZE_ALARM"
