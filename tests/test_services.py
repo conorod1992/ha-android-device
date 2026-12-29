@@ -546,29 +546,6 @@ async def test_dedicated_ble_actions_match_generic_command(
             {"channel": "Motion"},
             {"message": "remove_channel", "data": {"channel": "Motion"}},
         ),
-        ("kiosk_show_screensaver", {}, {"message": "kiosk_show_screensaver"}),
-        ("kiosk_hide_screensaver", {}, {"message": "kiosk_hide_screensaver"}),
-        (
-            "kiosk_show_camera",
-            {"entity_id": "camera.front_door"},
-            {
-                "message": "kiosk_show_camera",
-                "data": {"entity_id": "camera.front_door"},
-            },
-        ),
-        ("kiosk_hide_camera", {}, {"message": "kiosk_hide_camera"}),
-        (
-            "kiosk_set_brightness",
-            {"level": 20},
-            {"message": "kiosk_set_brightness", "data": {"level": 20.0}},
-        ),
-        (
-            "kiosk_set_volume",
-            {"volume": 30},
-            {"message": "kiosk_set_volume", "data": {"volume": 30.0}},
-        ),
-        ("kiosk_reload", {}, {"message": "kiosk_reload"}),
-        ("kiosk_default", {}, {"message": "kiosk_default"}),
         (
             "send_command",
             {"command": "command_future", "data": {"answer": 42}},
@@ -579,12 +556,6 @@ async def test_dedicated_ble_actions_match_generic_command(
 async def test_every_action_payload(
     hass: SimpleNamespace, service: str, data: dict, expected: dict
 ) -> None:
-    if service.startswith("kiosk_"):
-        with pytest.raises(HomeAssistantError) as error:
-            await call_action(hass, service, data)
-        assert error.value.translation_key == "unsupported_kiosk"
-        assert not hass.services.calls
-        return
     outgoing = await call_action(hass, service, data)
     assert {key: outgoing[key] for key in expected} == expected
     assert outgoing["target"] == ["webhook-phone"]
@@ -599,12 +570,6 @@ def test_numeric_bounds(hass: SimpleNamespace) -> None:
         hass.services.schemas["set_high_accuracy_interval"](
             {"device_id": "phone", "interval": 4}
         )
-    with pytest.raises(vol.Invalid):
-        hass.services.schemas["kiosk_set_brightness"](
-            {"device_id": "phone", "level": -1}
-        )
-    with pytest.raises(vol.Invalid):
-        hass.services.schemas["kiosk_set_volume"]({"device_id": "phone", "volume": 101})
 
 
 @pytest.mark.parametrize(
@@ -750,7 +715,6 @@ async def test_find_phone_defaults_to_immediate_ringtone_notification(
     ]
     assert hass.services.calls[0][2] == {
         "message": "command_screen_on",
-        "data": {"command": "reset"},
         "target": ["webhook-phone"],
     }
     ringtone = hass.services.calls[-1][2]
@@ -1000,3 +964,48 @@ async def test_find_phone_total_transport_failure_raises(
         "command_screen_on",
         "Finding phone",
     ]
+
+
+async def test_wake_only_unless_preference_explicit(hass):
+    for options, expected in (
+        ({}, None),
+        ({"keep_screen_on": True}, "keep_screen_on"),
+        ({"keep_screen_on": False}, "reset"),
+    ):
+        result = await call_action(hass, "turn_screen_on", options)
+        assert result.get("data", {}).get("command") == expected
+
+
+@pytest.mark.parametrize("duration", ["00:10:00", 600, {"minutes": 10}])
+async def test_normal_durations(hass, duration):
+    result = await call_action(hass, "set_timer", {"duration": duration})
+    assert "LENGTH:600," in result["data"]["intent_extras"]
+    for service in ("find_phone", "notify_until_acknowledged"):
+        data = {"device_id": "phone", "repeat_interval": duration}
+        if service.startswith("notify"):
+            data.update(title="Alert", message="Alarm")
+        assert (
+            hass.services.schemas[service](data)["repeat_interval"].total_seconds()
+            == 600
+        )
+
+
+def test_removed_and_unsupported_actions(hass):
+    assert not any(name.startswith("kiosk_") for name in hass.services.handlers)
+    broadcast = hass.services.schemas["send_broadcast_intent"]
+    for extra in (
+        {},
+        {"package_name": "example.app", "uri": "app://path"},
+        {"package_name": "example.app", "mime_type": "text/plain"},
+    ):
+        with pytest.raises(vol.Invalid):
+            broadcast({"device_id": "phone", "intent_action": "test", **extra})
+    for value in (False, True):
+        for service, action in (
+            ("prompt", {"actions": [{"id": value, "title": "Test"}]}),
+            ("ask_choice", {"choice_1_id": value}),
+        ):
+            with pytest.raises(vol.Invalid, match="Quote action IDs"):
+                hass.services.schemas[service](
+                    {"device_id": "phone", "title": "Test", "message": "Test", **action}
+                )

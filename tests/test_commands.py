@@ -288,7 +288,7 @@ def test_set_alarm_custom_ringtone_and_default_omission() -> None:
         ),
         (
             {"alarm": "time", "alarm_time": time(0, 15)},
-            "android.intent.extra.alarm.HOUR:12,"
+            "android.intent.extra.alarm.HOUR:0,"
             "android.intent.extra.alarm.MINUTES:15,"
             "android.intent.extra.alarm.IS_PM:false",
         ),

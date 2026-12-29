@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, time
+from decimal import Decimal
 from math import isfinite
 from typing import Any, Final
 from urllib.parse import quote, urlencode, urlsplit
@@ -231,7 +232,10 @@ def _location(data: dict[str, Any]) -> tuple[str, str | None]:
         MIN_LONGITUDE <= longitude <= MAX_LONGITUDE
     ):
         raise vol.Invalid("Coordinates are outside valid latitude/longitude ranges")
-    coordinates = f"{latitude:g},{longitude:g}"
+    # Preserve the shortest round-trippable decimals, even near zero.
+    coordinates = ",".join(
+        format(Decimal(str(value)), "f") for value in (latitude, longitude)
+    )
     return coordinates, data.get("label", "").strip() or None
 
 
@@ -285,7 +289,7 @@ def sms_payload(data: dict[str, Any]) -> dict[str, Any]:
     recipient = data.get("recipient", "").strip()
     uri = f"smsto:{quote(recipient, safe='+;,')}"
     if message := data.get("message", ""):
-        uri += f"?{urlencode({'body': message})}"
+        uri += f"?{urlencode({'body': message}, quote_via=quote)}"
     return _activity(ACTION_SENDTO, uri=uri)
 
 

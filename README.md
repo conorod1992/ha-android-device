@@ -242,12 +242,10 @@ The integration includes friendly actions for most supported tasks.
 
 Actions such as `dial_number`, `compose_sms`, `compose_email`, and `create_calendar_event` **open the appropriate Android screen**. They do not automatically place a call, send the message, send the email, or save the calendar event.
 
-### Deprecated kiosk actions
+### Removed kiosk actions
 
-Companion's `kiosk_*` commands are [iOS-only](https://companion.home-assistant.io/docs/integrations/ios-kiosk-mode/).
-Earlier versions incorrectly advertised them for Android. Existing action names remain
-registered so automations receive a clear error; they send no notification command.
-The raw command action also rejects these unsupported messages.
+The eight deprecated `kiosk_*` actions were iOS-only and have been removed.
+Replace these steps before upgrading. The raw action continues to reject them.
 
 For Android displays, use the supported brightness, volume, screen, and Companion page
 actions. See Companion's [Android Home App](https://companion.home-assistant.io/docs/integrations/android-home-app/)

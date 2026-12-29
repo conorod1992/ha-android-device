@@ -134,6 +134,13 @@ def live_update_payload(data: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def action_id_string(value: Any) -> str:
+    """Catch unquoted YAML yes/no before string conversion loses intent."""
+    if isinstance(value, bool) or value is None:
+        raise vol.Invalid('Quote action IDs such as "yes" and "no" in YAML')
+    return str(value).strip()
+
+
 def validate_actions(value: Any) -> list[dict[str, str]]:
     """Validate friendly prompt actions and return normalized values."""
     if not isinstance(value, list) or not 1 <= len(value) <= MAX_PROMPT_ACTIONS:
@@ -143,7 +150,7 @@ def validate_actions(value: Any) -> list[dict[str, str]]:
     for item in value:
         if not isinstance(item, dict) or set(item) != {"id", "title"}:
             raise vol.Invalid("Each action must contain only id and title")
-        action_id = str(item["id"]).strip()
+        action_id = action_id_string(item["id"])
         title = str(item["title"]).strip()
         if ACTION_ID_PATTERN.fullmatch(action_id) is None:
             raise vol.Invalid(

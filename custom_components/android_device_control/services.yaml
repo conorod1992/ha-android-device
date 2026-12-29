@@ -74,7 +74,6 @@ turn_screen_on:
   fields:
     device_id: *device_field
     keep_screen_on:
-      default: false
       selector:
         boolean:
 
@@ -383,7 +382,7 @@ launch_app:
         text:
 
 launch_activity:
-  fields: &intent_fields
+  fields:
     device_id: *device_field
     intent_action:
       required: true
@@ -449,7 +448,20 @@ set_persistent_connection:
           options: [always, home_wifi, screen_on, never]
 
 send_broadcast_intent:
-  fields: *intent_fields
+  fields:
+    device_id: *device_field
+    intent_action:
+      required: true
+      selector: {text: {}}
+    package_name:
+      required: true
+      selector: {text: {}}
+    advanced_intent:
+      collapsed: true
+      fields:
+        class_name: {selector: {text: {}}}
+        extras: {selector: {text: {}}}
+        structured_extras: {selector: {object: {}}}
 
 clear_notification:
   fields:
@@ -466,53 +478,6 @@ remove_notification_channel:
       required: true
       selector:
         text:
-
-kiosk_show_screensaver:
-  fields:
-    device_id: *device_field
-
-kiosk_hide_screensaver:
-  fields:
-    device_id: *device_field
-
-kiosk_show_camera:
-  fields:
-    device_id: *device_field
-    entity_id:
-      required: true
-      selector:
-        entity:
-          domain: camera
-
-kiosk_hide_camera:
-  fields:
-    device_id: *device_field
-
-kiosk_set_brightness:
-  fields:
-    device_id: *device_field
-    level: &kiosk_level
-      required: true
-      selector:
-        number:
-          min: 0
-          max: 100
-          step: 1
-          unit_of_measurement: "%"
-          mode: slider
-
-kiosk_set_volume:
-  fields:
-    device_id: *device_field
-    volume: *kiosk_level
-
-kiosk_reload:
-  fields:
-    device_id: *device_field
-
-kiosk_default:
-  fields:
-    device_id: *device_field
 
 send_command:
   fields:
@@ -635,8 +600,8 @@ prompt: &prompt_action
     actions:
       required: true
       example:
-        - {id: yes, title: "Yes"}
-        - {id: no, title: "No"}
+        - {id: "yes", title: "Yes"}
+        - {id: "no", title: "No"}
       selector:
         object:
     delivery_options:

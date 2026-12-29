@@ -32,7 +32,7 @@ documentation, and Android public intent documentation on 2026-10-31.
 | `command_webview` | Implemented | `open_webview`; paths and `entityId:` forms |
 | `remove_channel` | Implemented | `remove_notification_channel` |
 | `request_location_update` | Implemented | `request_location_update` |
-| `kiosk_*` | Not applicable | iOS-only. Earlier Android wrappers are deprecated and raise a clear error without dispatch; raw messages reject these commands. |
+| `kiosk_*` | Not applicable | iOS-only. The deprecated wrappers were removed. Raw commands still reject these messages. |
 | `clear_badge` | Not applicable | Documented for Apple platforms, not Android |
 | `update_complications` | Not applicable | Apple Watch only |
 | `update_widgets` | Not applicable | Listed in the cross-platform table but not the Android command table |

@@ -71,6 +71,7 @@ from .intents import (
 )
 from .notifications import (
     AcknowledgementOptions,
+    action_id_string,
     async_remove_notification_manager,
     get_notification_manager,
     image_notification_payload,
@@ -131,9 +132,22 @@ def _action_label(value: Any) -> str:
     return result
 
 
+def _duration(value: Any) -> timedelta:
+    """Accept standard HA durations without treating booleans as seconds."""
+    if isinstance(value, bool):
+        raise vol.Invalid("Use a duration or a number of seconds")
+    try:
+        duration = cv.positive_time_period(value)
+    except OverflowError as err:
+        raise vol.Invalid("Duration is out of range") from err
+    if duration <= timedelta(0):
+        raise vol.Invalid("Duration must be positive")
+    return duration
+
+
 def _find_phone_repeat_interval(value: Any) -> timedelta:
     """Validate and normalize the delay between Find Phone attempts."""
-    duration = cv.positive_time_period_dict(value)
+    duration = _duration(value)
     seconds = duration.total_seconds()
     if not MIN_FIND_PHONE_REPEAT_INTERVAL <= seconds <= MAX_FIND_PHONE_REPEAT_INTERVAL:
         raise vol.Invalid("Repeat interval must be between 3 seconds and 10 minutes")
@@ -142,7 +156,7 @@ def _find_phone_repeat_interval(value: Any) -> timedelta:
 
 def _ack_repeat_interval(value: Any) -> timedelta:
     """Validate the conservative managed-notification repeat interval."""
-    duration = cv.positive_time_period_dict(value)
+    duration = _duration(value)
     seconds = duration.total_seconds()
     if not MIN_ACK_REPEAT_INTERVAL <= seconds <= MAX_ACK_REPEAT_INTERVAL:
         raise vol.Invalid("Repeat interval must be between 1 minute and 1 hour")
@@ -786,6 +800,8 @@ def _register_notification_services(hass: HomeAssistant) -> None:
                 vol.Optional("choices"): validate_actions,
                 **{
                     vol.Optional(f"choice_{number}_{part}"): _action_label
+                    if part == "label"
+                    else action_id_string
                     for number in range(1, 4)
                     for part in ("label", "id")
                 },
@@ -896,11 +912,6 @@ def _register_action(
     async def handle(call: ServiceCall) -> Any:
         token = DISPATCH_CONTEXT.set(call.context)
         try:
-            if name.startswith("kiosk_"):
-                raise ServiceValidationError(
-                    translation_domain=DOMAIN,
-                    translation_key="unsupported_kiosk",
-                )
             return await handler(call)
         except vol.Invalid as err:
             raise ServiceValidationError(str(err)) from err
@@ -986,11 +997,6 @@ def async_register_services(
         SERVICE_STOP_TTS: "command_stop_tts",
         SERVICE_REQUEST_LOCATION_UPDATE: "request_location_update",
         SERVICE_UPDATE_SENSORS: "command_update_sensors",
-        SERVICE_KIOSK_SHOW_SCREENSAVER: "kiosk_show_screensaver",
-        SERVICE_KIOSK_HIDE_SCREENSAVER: "kiosk_hide_screensaver",
-        SERVICE_KIOSK_HIDE_CAMERA: "kiosk_hide_camera",
-        SERVICE_KIOSK_RELOAD: "kiosk_reload",
-        SERVICE_KIOSK_DEFAULT: "kiosk_default",
     }
     for service_name, message in simple_messages.items():
         _register(
@@ -1000,10 +1006,12 @@ def async_register_services(
     _register(
         hass,
         SERVICE_TURN_SCREEN_ON,
-        _schema({vol.Optional("keep_screen_on", default=False): cv.boolean}),
+        _schema({vol.Optional("keep_screen_on"): cv.boolean}),
         lambda data: payload(
             "command_screen_on",
-            {"command": "keep_screen_on" if data["keep_screen_on"] else "reset"},
+            {"command": "keep_screen_on" if data["keep_screen_on"] else "reset"}
+            if "keep_screen_on" in data
+            else None,
         ),
     )
     _register(
@@ -1030,7 +1038,7 @@ def async_register_services(
     _register(
         hass,
         SERVICE_SET_SCREEN_TIMEOUT,
-        _schema({vol.Required("duration"): cv.positive_time_period_dict}),
+        _schema({vol.Required("duration"): _duration}),
         lambda data: screen_timeout_payload(data["duration"]),
     )
     for name, message in {
@@ -1153,9 +1161,7 @@ def async_register_services(
     _register(
         hass,
         SERVICE_SNOOZE_ALARM,
-        _schema(
-            {vol.Optional("duration"): cv.positive_time_period_dict} | _clock_fields()
-        ),
+        _schema({vol.Optional("duration"): _duration} | _clock_fields()),
         snooze_alarm_payload,
     )
     _register(
@@ -1169,7 +1175,7 @@ def async_register_services(
         SERVICE_SET_TIMER,
         _schema(
             {
-                vol.Required("duration"): cv.positive_time_period_dict,
+                vol.Required("duration"): _duration,
                 vol.Optional("label"): cv.string,
                 vol.Optional("skip_ui", default=False): cv.boolean,
             }
@@ -1204,18 +1210,27 @@ def async_register_services(
     )
     intent_fields = {
         vol.Required("intent_action"): _non_empty,
-        vol.Optional("package_name"): cv.string,
         vol.Optional("class_name"): cv.string,
-        vol.Optional("uri"): cv.string,
-        vol.Optional("mime_type"): cv.string,
         vol.Optional("extras"): cv.string,
         vol.Optional("structured_extras", default=[]): [dict],
     }
-    _register(hass, SERVICE_LAUNCH_ACTIVITY, _schema(intent_fields), _activity_builder)
+    _register(
+        hass,
+        SERVICE_LAUNCH_ACTIVITY,
+        _schema(
+            intent_fields
+            | {
+                vol.Optional("package_name"): cv.string,
+                vol.Optional("uri"): cv.string,
+                vol.Optional("mime_type"): cv.string,
+            }
+        ),
+        _activity_builder,
+    )
     _register(
         hass,
         SERVICE_SEND_BROADCAST_INTENT,
-        _schema(intent_fields),
+        _schema(intent_fields | {vol.Required("package_name"): _non_empty}),
         _broadcast_builder,
     )
     _register(
@@ -1252,28 +1267,6 @@ def async_register_services(
         _schema({vol.Required("channel"): _non_empty}),
         lambda data: payload("remove_channel", {"channel": data["channel"]}),
     )
-    _register(
-        hass,
-        SERVICE_KIOSK_SHOW_CAMERA,
-        _schema({vol.Required("entity_id"): cv.entity_id}),
-        lambda data: payload("kiosk_show_camera", {"entity_id": data["entity_id"]}),
-    )
-    for name, message, field in (
-        (SERVICE_KIOSK_SET_BRIGHTNESS, "kiosk_set_brightness", "level"),
-        (SERVICE_KIOSK_SET_VOLUME, "kiosk_set_volume", "volume"),
-    ):
-        _register(
-            hass,
-            name,
-            _schema(
-                {
-                    vol.Required(field): vol.All(
-                        vol.Coerce(float), vol.Range(min=0, max=100)
-                    )
-                }
-            ),
-            lambda data, msg=message, key=field: payload(msg, {key: data[key]}),
-        )
     _register(
         hass,
         SERVICE_SEND_COMMAND,

@@ -203,7 +203,10 @@ def dismiss_alarm_payload(data: dict[str, Any]) -> dict[str, Any]:
     if mode == "time":
         if alarm_time is None:
             raise vol.Invalid("Alarm time is required when dismissing by time")
-        hour_12 = alarm_time.hour % 12 or 12
+        # DeskClock treats 12 AM as noon. Only convert afternoon hours.
+        hour_12 = alarm_time.hour
+        if hour_12 > NOON_HOUR:
+            hour_12 -= NOON_HOUR
         extras.extend(
             [
                 f"{EXTRA_HOUR}:{hour_12}",
@@ -235,6 +238,8 @@ def snooze_alarm_payload(data: dict[str, Any]) -> dict[str, Any]:
 
 def set_timer_payload(data: dict[str, Any]) -> dict[str, Any]:
     """Build an Android AlarmClock set-timer intent."""
+    if data["duration"].microseconds:
+        raise vol.Invalid("Timer duration must use whole seconds")
     seconds = int(data["duration"].total_seconds())
     if not 1 <= seconds <= MAX_TIMER_SECONDS:
         raise vol.Invalid("Timer duration must be between 1 second and 24 hours")
@@ -283,6 +288,10 @@ def intent_payload(message: str, data: dict[str, Any]) -> dict[str, Any]:
         raise vol.Invalid("Intent action must not be empty")
     if message == "command_broadcast_intent" and not package:
         raise vol.Invalid("Package name is required for broadcast intents")
+    if message == "command_broadcast_intent" and (
+        data.get("uri") or data.get("mime_type")
+    ):
+        raise vol.Invalid("Companion supports URIs and MIME types only for activities")
     if class_name and not package:
         raise vol.Invalid("Package name is required when class name is set")
     if extras:

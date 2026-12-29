@@ -306,7 +306,7 @@ class FindPhoneManager:
         """Send one attempt, isolating transient command failures."""
         commands: list[dict[str, Any]] = []
         if first and session.options.wake_screen:
-            commands.append(payload("command_screen_on", {"command": "reset"}))
+            commands.append(payload("command_screen_on"))
         if first and session.options.flashlight:
             commands.append(payload("command_flashlight", {"command": "turn_on"}))
         if (
