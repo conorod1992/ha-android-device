@@ -1253,3 +1253,33 @@ async def test_reject_snooze_without_a_usable_reminder(hass, extra):
             hass, "notify_until_acknowledged", {"message": "M", "title": "T", **extra}
         )
     assert not hass.services.calls
+
+
+@pytest.mark.parametrize("window", [0.2, 86401, True])
+async def test_alert_window_cannot_outlive_a_button(hass, window):
+    with pytest.raises(vol.Invalid):
+        await call_action(
+            hass,
+            "notify_until_acknowledged",
+            {"message": "Leak", "title": "Kitchen", "expires_after": window},
+        )
+    assert not hass.services.calls
+
+
+@pytest.mark.parametrize(
+    ("attempts", "window", "ttl"),
+    [(2, "00:00:30", 30_000), (1, {"hours": 3}, 10_800_000)],
+)
+async def test_alert_offline_delivery_window(hass, attempts, window, ttl):
+    body = await call_action(
+        hass,
+        "notify_until_acknowledged",
+        {
+            "message": "Leak",
+            "title": "Kitchen",
+            "max_attempts": attempts,
+            "expires_after": window,
+        },
+    )
+    assert body["data"]["ttl"] == ttl
+    assert body["data"]["priority"] == "high"

@@ -116,6 +116,7 @@ class AcknowledgementOptions:
     repeat_interval: float
     max_attempts: int
     clear_on_expiry: bool = False
+    expires_after: float | None = None
     resume_after_restart: bool = False
     escalation_channel: str | None = None
     escalation_speech: bool = False
@@ -170,13 +171,23 @@ class AcknowledgementSession:
 
     def attempt_ttl_ms(self, now: float) -> int:
         """Give a delayed attempt only the remainder of its scheduled window."""
-        interval = self.options.repeat_interval
-        until = min(
-            self.created_at + self.schedule_shift + self.following_slot * interval,
-            self.expires_at,
-        )
+        options = self.options
+        interval = options.repeat_interval
+        window = options.expires_after or interval
+        if (
+            options.expires_after
+            and self.following_slot == options.max_attempts
+            and not options.clear_on_expiry
+        ):
+            # A retained final button remains usable after repeats end.
+            until = self.created_at + SESSION_TTL
+        else:
+            until = min(
+                self.created_at + self.schedule_shift + self.following_slot * interval,
+                self.expires_at,
+            )
         # The relay omits zero. One millisecond requests immediate delivery.
-        return max(1, min(int(interval * 1000), math.ceil((until - now) * 1000)))
+        return max(1, min(int(window * 1000), math.ceil((until - now) * 1000)))
 
     def snooze_action(self, slot: int) -> str:
         """Bind a snooze action to a specific attempt on one device."""
@@ -309,6 +320,7 @@ def ack_to_dict(session: AcknowledgementSession) -> dict[str, Any]:
             "repeat_interval": options.repeat_interval,
             "max_attempts": options.max_attempts,
             "clear_on_expiry": options.clear_on_expiry,
+            "expires_after": options.expires_after,
             "escalation_channel": options.escalation_channel,
             "escalation_speech": options.escalation_speech,
             "next_slot": session.next_slot,
@@ -409,6 +421,11 @@ def restore_acknowledgement(
     limit = int(data["max_attempts"])
     slot = int(data["next_slot"])
     duration = data.get("snooze_duration")
+    window = data.get("expires_after")
+    if window is not None:
+        window = float(window)
+        if not 1 <= window <= SESSION_TTL:
+            raise ValueError("Invalid offline delivery window")
     shift = float(data.get("schedule_shift", 0))
     if duration is not None:
         duration = float(duration)
@@ -445,6 +462,7 @@ def restore_acknowledgement(
         max_attempts=limit,
         resume_after_restart=True,
         clear_on_expiry=data.get("clear_on_expiry") is True,
+        expires_after=window,
         escalation_channel=_string(data, "escalation_channel")
         if data.get("escalation_channel")
         else None,

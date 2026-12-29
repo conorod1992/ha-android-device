@@ -203,6 +203,14 @@ def _expires_after(value: Any) -> timedelta:
     return duration
 
 
+def _alert_delivery_window(value: Any) -> timedelta:
+    """Never queue an alert beyond the lifetime of its button."""
+    duration = _duration(value)
+    if not 1 <= duration.total_seconds() <= SESSION_TTL:
+        raise vol.Invalid("Alert delivery must be between 1 second and 24 hours")
+    return duration
+
+
 def _wait_duration(value: Any) -> timedelta:
     """Bound a blocking response action to one hour."""
     duration = _duration(value)
@@ -756,6 +764,9 @@ async def _async_notify_until_acknowledged(
         channel=data["channel"],
         acknowledgement_label=data["acknowledgement_label"],
         clear_on_expiry=data["clear_on_expiry"],
+        expires_after=data["expires_after"].total_seconds()
+        if "expires_after" in data
+        else None,
         resume_after_restart=data["resume_after_restart"],
         escalation_channel=data.get("escalation_channel"),
         escalation_speech=data["escalation_speech"],
@@ -1279,6 +1290,7 @@ def _register_notification_services(hass: HomeAssistant) -> None:
                 vol.Optional("tag"): _non_empty,
                 vol.Optional("resume_after_restart", default=False): cv.boolean,
                 vol.Optional("clear_on_expiry", default=False): cv.boolean,
+                vol.Optional("expires_after"): _alert_delivery_window,
                 vol.Optional("first_response_wins", default=False): cv.boolean,
                 vol.Optional("backup_person"): vol.All(
                     cv.entities_domain("person"), vol.Length(min=1)

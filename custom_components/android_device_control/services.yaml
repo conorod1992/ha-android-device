@@ -862,6 +862,7 @@ notify_until_acknowledged:
       collapsed: true
       fields:
         clear_on_expiry: {default: false, selector: {boolean: {}}}
+        expires_after: *offline_delivery
         resume_after_restart: {default: false, selector: {boolean: {}}}
         snooze_duration: {selector: {duration: {enable_day: false}}}
         snooze_label: {selector: {text: {}}}

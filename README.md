@@ -502,6 +502,8 @@ data:
   max_attempts: 5
 ```
 
+By default, each cloud push can wait until the next repeat or the end of the final interval. Use `expires_after` to set a delivery window from one second to 24 hours. An attempt can never queue beyond the next repeat or a scheduled clear. With `clear_on_expiry: false`, a longer window lets the final alert reach a reconnecting phone while the button is still valid. This does not delay the expiry event or add repeats.
+
 Omit `tag` to get a new tag for each alert. A parcel notification then leaves a water leak alert running. Set an explicit tag when a new message should replace an older one. The action returns `tag` and `group_id` for this call and a `session_id` for each dispatched device. A valid selection filtered down to nobody by `home_only` returns `devices: []`. Invalid selections still raise errors.
 
 Use `stop_notify_until_acknowledged` to stop repeats and request a clear. If a newer question owns the same device and tag, Stop leaves it alone. Use `clear_notification` to dismiss that question explicitly.

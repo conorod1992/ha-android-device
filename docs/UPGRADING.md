@@ -2,7 +2,7 @@
 
 ## From 3.0 to 3.1
 
-Urgent notifications now queue in cloud push for one hour by default. Use `expires_after` to choose a different window, or `data: {ttl: 0}` for immediate-only requests. Each repeating alert attempt can wait for one interval. Notification clears can queue for up to 24 hours. Review [delivery and tag reuse](COMPATIBILITY.md) if you reuse tags across automations.
+Urgent notifications now queue in cloud push for one hour by default. Use `expires_after` to choose a different window, or `data: {ttl: 0}` for immediate-only requests. Repeating alerts default to one interval per attempt. Use `expires_after` to shorten this or let the retained final notification wait longer, up to 24 hours from the first send. Notification clears can queue for up to 24 hours. Review [delivery and tag reuse](COMPATIBILITY.md) if you reuse tags across automations.
 
 A missing alert tag now creates a unique alert. If you rely on the same automation replacing its last alert, give it an explicit `tag`. Existing automations with the old explicit `android_device_control_acknowledgement` tag keep replacing each other until you change or remove that field. Use `list_active_alerts` to look up IDs. A stop using the original dynamic selection matches the saved recipients of alerts started with 3.1. Use explicit device and tag for older alerts.
 

@@ -136,6 +136,7 @@ data:
   message: Please check the freezer door.
   repeat_interval: "00:05:00"
   max_attempts: 4
+  expires_after: "01:00:00"
   snooze_duration: "00:10:00"
   backup_person: person.alex
   backup_after: 2
@@ -143,6 +144,8 @@ data:
   resume_after_restart: true
 response_variable: freezer_alert
 ```
+
+In this example each queued push expires by the next repeat. The final notification can wait up to one hour in cloud push if the device is offline. The alert still expires on schedule. A retained button works for up to 24 hours from the first send.
 
 The integration selects backup registrations at the start. The primary `home_only` filter does not restrict backups. Review the selected people before sharing private messages. Use `backup_device_id` for specific phones, or combine it with `backup_person`. Duplicate targets are skipped. The response includes `backup_device_ids` when backups are selected. Check `backup_errors` for any unavailable recipients. A missing backup leaves the primary running. Later dispatch failures are logged.
 

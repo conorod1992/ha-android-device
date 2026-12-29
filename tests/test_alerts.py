@@ -405,3 +405,39 @@ async def test_last_reminder_before_token_expiry_survives_reload(monkeypatch):
         assert hass.bus.fired[-1][0] == EVENT_NOTIFICATION_ACKNOWLEDGED
     finally:
         await manager.async_shutdown()
+
+
+@pytest.mark.parametrize(
+    ("window", "clear", "last_ttl"),
+    [(3600, False, 3_600_000), (3600, True, 50_000), (86400, False, 86_330_000)],
+)
+async def test_custom_queue_window_survives_reload_and_respects_button_lifetime(
+    monkeypatch, window, clear, last_ttl
+):
+    hass, recorder, store = FakeHass(), Recorder(), FakeStore()
+    manager = NotificationManager(hass, recorder.send, store)
+    now = notifications.time.time()
+    monkeypatch.setattr(notifications.time, "time", lambda: now)
+    try:
+        await manager.async_start_acknowledgement(
+            PHONE,
+            ack_options(
+                max_attempts=2,
+                repeat_interval=60,
+                expires_after=window,
+                clear_on_expiry=clear,
+                resume_after_restart=True,
+            ),
+        )
+        assert recorder.calls[-1][1]["data"]["ttl"] == 60_000
+        await manager.async_shutdown()
+        now += 70
+        manager = NotificationManager(hass, recorder.send, store)
+        await manager._async_ensure_loaded()
+        for _ in range(10):
+            await asyncio.sleep(0)
+            if len(recorder.calls) == 2:
+                break
+        assert recorder.calls[-1][1]["data"]["ttl"] == last_ttl
+    finally:
+        await manager.async_shutdown()
