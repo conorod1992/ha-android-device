@@ -400,7 +400,7 @@ async def test_acknowledgement_action_cancels_and_clears(phone: AndroidTarget) -
     assert manager.acknowledgements == {}
     assert recorder.calls[-1][1] == {
         "message": "clear_notification",
-        "data": {"tag": "door"},
+        "data": {"tag": "door", "priority": "high", "ttl": 1},
     }
     assert hass.bus.fired[-1][0] == EVENT_NOTIFICATION_ACKNOWLEDGED
     assert hass.bus.fired[-1][1]["attempts"] == 1

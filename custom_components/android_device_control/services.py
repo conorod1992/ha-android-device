@@ -25,6 +25,7 @@ from .commands import (
     COMMON_APPS,
     DND_MODES,
     HIGH_ACCURACY_MODES,
+    IMMEDIATE_DELIVERY,
     MEDIA_COMMANDS,
     PERSISTENT_MODES,
     RINGER_MODES,
@@ -327,7 +328,7 @@ async def _async_send(
 
 
 def _resolve_targets_independently(
-    hass: HomeAssistant, device_ids: list[str]
+    hass: HomeAssistant, device_ids: list[str], *, diagnostic: bool = False
 ) -> tuple[list[AndroidTarget], list[dict[str, Any]]]:
     """Resolve each selected device without one stale target blocking the rest."""
     targets: list[AndroidTarget] = []
@@ -351,7 +352,7 @@ def _resolve_targets_independently(
                 continue
             targets.append(target)
         except HomeAssistantError as err:
-            if len(unique_ids) == 1:
+            if len(unique_ids) == 1 and not diagnostic:
                 raise
             failures.append(
                 {
@@ -363,7 +364,7 @@ def _resolve_targets_independently(
                     "error": str(err),
                 }
             )
-    if not targets:
+    if not targets and not diagnostic:
         raise ServiceValidationError(
             translation_domain=DOMAIN,
             translation_key="targets_unavailable",
@@ -506,7 +507,7 @@ async def _async_notification(hass: HomeAssistant, call: ServiceCall) -> dict[st
 async def _async_test_phone(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any]:
     """Run receipt diagnostics independently on each device."""
     targets, devices = _resolve_targets_independently(
-        hass, notification_recipients(hass, dict(call.data))
+        hass, notification_recipients(hass, dict(call.data)), diagnostic=True
     )
     manager = get_notification_manager(hass, partial(_async_send, hass))
     results = await asyncio.gather(
@@ -529,7 +530,9 @@ async def _async_test_phone(hass: HomeAssistant, call: ServiceCall) -> dict[str,
             devices.append(result)
     for item in devices:
         if "error" in item:
-            item.update(status="error", received=False, latency_ms=None)
+            item.update(
+                status="error", received=False, latency_ms=None, session_id=None
+            )
     return {"devices": devices}
 
 
@@ -538,18 +541,13 @@ async def _async_ask_and_wait(hass: HomeAssistant, call: ServiceCall) -> dict[st
     group = ResponseGroup(transient=True)
     manager = get_notification_manager(hass, partial(_async_send, hass))
     timeout = call.data["timeout"].total_seconds()
-    with manager.waiter(group.group_id) as future:
-        try:
-            async with asyncio.timeout(timeout):
-                await _async_prompt(hass, call, group=group)
-                return await asyncio.shield(future)
-        except TimeoutError:
-            if future.done():
-                return future.result()
-            return {"status": "timeout", "group_id": group.group_id}
-        finally:
-            if not group.winner:
-                await manager.async_end_question(group)
+    try:
+        result = await manager.async_wait_for_response(
+            group.group_id, partial(_async_prompt, hass, call, group=group), timeout
+        )
+        return {"group_id": group.group_id, **result}
+    finally:
+        manager.cancel_question(group)
 
 
 def _prompt_actions(service: str, data: dict[str, Any]) -> list[dict[str, str]]:
@@ -591,6 +589,8 @@ async def _async_prompt(
         raise vol.Invalid("Use either multiple replies or first response wins")
     actions = _prompt_actions(service, data)
     presentation = presentation_data(data)
+    if group and group.transient:
+        presentation.update(IMMEDIATE_DELIVERY)
     manager = get_notification_manager(hass, partial(_async_send, hass))
     results = await asyncio.gather(
         *(

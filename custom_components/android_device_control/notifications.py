@@ -6,8 +6,8 @@ import asyncio
 import logging
 import time
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Awaitable, Callable, Coroutine
+from functools import partial
 from typing import Any
 from uuid import uuid4
 
@@ -115,6 +115,7 @@ class NotificationManager:
         self.stale_acknowledgements: dict[str, StaleAcknowledgement] = {}
         self._ack_locks = SessionLocks()
         self._waiters: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._requests: set[asyncio.Task[None]] = set()
         self._startup = asyncio.Event()
         if not isinstance(hass, HomeAssistant):
             self._startup.set()
@@ -123,20 +124,55 @@ class NotificationManager:
         self._unsubscribers: list[Callable[[], None]] = []
         self._restore_task: asyncio.Task[None] | None = None
 
-    @contextmanager
-    def waiter(self, key: str) -> Iterator[asyncio.Future[dict[str, Any]]]:
-        """Register before dispatch, including synchronous or very fast replies."""
-        ensure_running(self._closing)
-        future: asyncio.Future[dict[str, Any]] = (
-            asyncio.get_running_loop().create_future()
+    def _background(self, coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+        task = async_create_background_task(
+            self.hass, coro, f"{DOMAIN} notification request"
         )
-        self._waiters[key] = future
+        self._requests.add(task)
+        task.add_done_callback(self._requests.discard)
+        return task
+
+    async def async_wait_for_response(
+        self, key: str, send: Callable[[], Awaitable[Any]], wait_seconds: float
+    ) -> dict[str, Any]:
+        """Return the first response without waiting for slow sibling sends."""
+        ensure_running(self._closing)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait_seconds
+        response: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._waiters[key] = response
+
+        async def dispatch() -> None:
+            # Let an in-flight send finish so it can clear a losing prompt.
+            # The original deadline also bounds work after a fast reply.
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await send()
+            except TimeoutError:
+                self._resolve_waiter(key, {"status": "timeout"})
+            except asyncio.CancelledError:
+                self._resolve_waiter(key, {"status": "cancelled"})
+                raise
+            except Exception as err:  # noqa: BLE001 - forward dispatch errors to the script
+                if not response.done():
+                    response.set_exception(err)
+
+        task = self._background(dispatch())
         try:
-            yield future
+            async with asyncio.timeout_at(deadline):
+                return await asyncio.shield(response)
+        except TimeoutError:
+            return response.result() if response.done() else {"status": "timeout"}
         finally:
             self._waiters.pop(key, None)
-            if not future.done():
-                future.cancel()
+            if not response.done():
+                response.cancel()
+                task.cancel()
+
+    def cancel_question(self, group: ResponseGroup) -> None:
+        """Invalidate replies before scheduling best-effort network cleanup."""
+        if group.claim("cancelled") and not self._closing:
+            self._background(self.async_end_question(group))
 
     def _resolve_waiter(self, key: str, result: dict[str, Any]) -> None:
         future = self._waiters.get(key)
@@ -401,11 +437,11 @@ class NotificationManager:
             notification_data["tag"] = session.display_tag
         if show_in_android_auto:
             notification_data["car_ui"] = True
-        if confirm_delivery:
-            notification_data.update(receipt_fields(session_id))
-            self._add_confirmation(session_id, target, tag)
-            await self._async_save()
         try:
+            if confirm_delivery:
+                notification_data.update(receipt_fields(session_id))
+                self._add_confirmation(session_id, target, tag)
+                await self._async_save()
             ensure_running(self._closing)
             await self.async_send_notification(
                 target,
@@ -441,7 +477,7 @@ class NotificationManager:
         key = (target.device_id, tag)
         async with self._ack_locks.get(key):
             ensure_running(self._closing)
-            if prompt and prompt.closed:
+            if prompt and (prompt.closed or (prompt.group and prompt.group.winner)):
                 raise HomeAssistantError("Question already closed")
             await self._send(target, body)
             ensure_running(self._closing)
@@ -477,8 +513,8 @@ class NotificationManager:
         notification_data = dict(correlated_payload.get("data", {}))
         notification_data.update(receipt_fields(session_id))
         correlated_payload["data"] = notification_data
-        await self._async_save()
         try:
+            await self._async_save()
             ensure_running(self._closing)
             await self.async_send_notification(target, correlated_payload)
             ensure_running(self._closing)
@@ -509,6 +545,8 @@ class NotificationManager:
         old: AcknowledgementSession | None = None
         async with self._ack_locks.get(key):
             ensure_running(self._closing)
+            if options.group and options.group.winner:
+                raise HomeAssistantError("Alert already acknowledged")
             old = self.acknowledgements.get(key)
             session = AcknowledgementSession(
                 target=target,
@@ -577,6 +615,11 @@ class NotificationManager:
             self._resolve_waiter(key, {"status": "cancelled"})
         while self._unsubscribers:
             self._unsubscribers.pop()()
+        requests = list(self._requests)
+        for task in requests:
+            task.cancel()
+        if requests:
+            await asyncio.gather(*requests, return_exceptions=True)
         if (
             self._restore_task is not None
             and self._restore_task is not asyncio.current_task()
@@ -797,7 +840,8 @@ class NotificationManager:
         ]
         for item in members:
             item.closed = True
-        await self._async_save()
+        if not group.transient:
+            await self._async_save()
         await asyncio.gather(
             *(self._async_close_prompt(item) for item in members if not item.pending)
         )
@@ -828,19 +872,17 @@ class NotificationManager:
             "message": "Testing notification delivery",
             "data": {**IMMEDIATE_DELIVERY, "tag": tag, "timeout": 10},
         }
-        with self.waiter(session_id) as future:
-            start = time.monotonic()
-            try:
-                async with asyncio.timeout(wait_seconds):
-                    await self.async_send_confirmed(
-                        target, body, tag, session_id=session_id
-                    )
-                    result = await asyncio.shield(future)
-            except TimeoutError:
-                result = future.result() if future.done() else {"status": "timeout"}
-            finally:
-                if self.confirmations.pop(session_id, None):
-                    await self._async_save()
+        start = time.monotonic()
+        try:
+            result = await self.async_wait_for_response(
+                session_id,
+                partial(
+                    self.async_send_confirmed, target, body, tag, session_id=session_id
+                ),
+                wait_seconds,
+            )
+        finally:
+            self.confirmations.pop(session_id, None)
         received_at = result.get("received_at")
         return {
             "device_id": target.device_id,
@@ -1006,7 +1048,10 @@ class NotificationManager:
 
     async def _clear(self, target: AndroidTarget, tag: str) -> None:
         try:
-            await self._send(target, payload("clear_notification", {"tag": tag}))
+            await self._send(
+                target,
+                payload("clear_notification", {**IMMEDIATE_DELIVERY, "tag": tag}),
+            )
         except Exception:  # noqa: BLE001 - best-effort reconciliation
             _LOGGER.warning(
                 "Could not clear managed notification for %s",
