@@ -1,0 +1,57 @@
+blueprint:
+  name: Escalate an unanswered Android alert
+  description: >-
+    Requires Android Device Control 3. Choose one primary device and its alert tag.
+    When that device stops repeating without an acknowledgement, send a separate
+    urgent notification to the backup person. This includes interruptions after
+    a restart if the original alert did not opt into resumption.
+  domain: automation
+  homeassistant:
+    min_version: 2026.7.2
+  input:
+    primary_device:
+      name: Primary phone or tablet
+      selector:
+        device:
+          integration: mobile_app
+    alert_tag:
+      name: Original notification tag
+      description: Match the tag on the original repeating alert exactly.
+      selector:
+        text:
+    backup_person:
+      name: Backup person
+      description: Select a person linked to an Android phone or tablet.
+      selector:
+        entity:
+          domain: person
+    title:
+      name: Backup notification title
+      default: Unanswered alert
+      selector:
+        text:
+    message:
+      name: Backup notification message
+      description: Choose the message to send. The original notification content stays private.
+      selector:
+        text:
+          multiline: true
+    channel:
+      name: Backup notification channel
+      default: Urgent
+      selector:
+        text:
+
+mode: queued
+triggers:
+  - trigger: android_device_control.notification_expired
+    options:
+      device_id: !input primary_device
+      tag: !input alert_tag
+actions:
+  - action: android_device_control.notify_urgent
+    data:
+      person_entity_id: !input backup_person
+      title: !input title
+      message: !input message
+      channel: !input channel

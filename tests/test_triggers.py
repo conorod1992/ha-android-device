@@ -7,10 +7,23 @@ from pathlib import Path
 import pytest
 import voluptuous as vol
 from homeassistant import loader
+from homeassistant.components.blueprint import (
+    BLUEPRINT_SCHEMA,
+    Blueprint,
+    BlueprintInputs,
+)
 from homeassistant.core import Context, HomeAssistant
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import trigger
+from homeassistant.helpers.script import Script
+from homeassistant.util.yaml import load_yaml
 
-from custom_components.android_device_control.const import DOMAIN
+from custom_components.android_device_control import services
+from custom_components.android_device_control.const import (
+    DOMAIN,
+    EVENT_NOTIFICATION_ACKNOWLEDGED,
+    EVENT_NOTIFICATION_EXPIRED,
+)
 from custom_components.android_device_control.trigger import async_get_triggers
 
 ROOT = Path("custom_components/android_device_control")
@@ -89,3 +102,69 @@ async def test_trigger_does_not_match_invalid_or_unquoted_action_ids(automation)
     ):
         with pytest.raises(vol.Invalid):
             await triggers[key].async_validate_config(automation, {"options": options})
+
+
+async def test_escalation_blueprint_targets_backup_person_on_matching_expiry(
+    automation,
+):
+    hass = automation
+    blueprint = Blueprint(
+        load_yaml("blueprints/automation/escalate_android_alert.yaml"),
+        expected_domain="automation",
+        schema=BLUEPRINT_SCHEMA,
+    )
+    inputs = BlueprintInputs(
+        blueprint,
+        {
+            "use_blueprint": {
+                "input": {
+                    "primary_device": "original",
+                    "alert_tag": "fridge",
+                    "backup_person": "person.alex",
+                    "message": "Check the fridge",
+                }
+            }
+        },
+    )
+    inputs.validate()
+    config = inputs.async_substitute()
+    triggers = await trigger.async_validate_trigger_config(
+        hass, cv.TRIGGER_SCHEMA(config["triggers"])
+    )
+    actions = Script(hass, cv.SCRIPT_SCHEMA(config["actions"]), "Escalation", DOMAIN)
+    calls = []
+
+    async def record(call):
+        calls.append(call.data)
+
+    services.async_register_services(hass)
+    schema = hass.services.async_services()[DOMAIN]["notify_urgent"].schema
+    hass.services.async_register(DOMAIN, "notify_urgent", record, schema=schema)
+
+    async def run(variables, context):
+        await actions.async_run(variables, context)
+
+    remove = await trigger.async_initialize_triggers(
+        hass, triggers, run, DOMAIN, "Backup", logging.getLogger(__name__).log
+    )
+    assert remove
+    try:
+        event = {
+            "device_id": "original",
+            "tag": "fridge",
+            "reason": "attempts_exhausted",
+        }
+        hass.bus.async_fire(EVENT_NOTIFICATION_ACKNOWLEDGED, event)
+        hass.bus.async_fire(
+            EVENT_NOTIFICATION_EXPIRED, {**event, "device_id": "unrelated"}
+        )
+        hass.bus.async_fire(EVENT_NOTIFICATION_EXPIRED, {**event, "tag": "door"})
+        hass.bus.async_fire(EVENT_NOTIFICATION_EXPIRED, event)
+        await hass.async_block_till_done()
+        (call,) = calls
+        assert call["person_entity_id"] == ["person.alex"]
+        assert call["message"] == "Check the fridge"
+        assert call["channel"] == "Urgent"
+    finally:
+        remove()
+        await services.async_unregister_services(hass)
