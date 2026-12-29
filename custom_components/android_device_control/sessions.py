@@ -143,6 +143,7 @@ class AcknowledgementSession:
     next_slot: int = 1
     schedule_shift: float = 0
     snoozed: bool = False
+    stop_requests: int = 0
     rescheduled: asyncio.Event = field(default_factory=asyncio.Event)
 
     @property

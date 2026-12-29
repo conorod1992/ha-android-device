@@ -859,12 +859,7 @@ async def _async_stop_notify_until_acknowledged(
                 hass, missing, diagnostic=bool(records)
             )
             stops.extend((target, data["tag"], None) for target in targets)
-    stopped = await asyncio.gather(
-        *(
-            manager.async_stop_acknowledgement(target, tag, session_id=sid)
-            for target, tag, sid in stops
-        )
-    )
+    stopped = await manager.async_stop_alerts(stops)
     return {
         "devices": failures
         + [

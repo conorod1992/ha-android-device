@@ -724,6 +724,16 @@ class NotificationManager:
             self.confirmations.popitem(last=False)
         return session
 
+    def _has_active_primary(self, group: ResponseGroup | None) -> bool:
+        """Only a live primary can bring a new backup into an alert."""
+        return any(
+            item.options.group is group
+            and item.options.origin
+            and not item.options.origin.backup
+            and not item.stop_requests
+            for item in self.acknowledgements.values()
+        )
+
     def _ensure_alert_open(self, options: AcknowledgementOptions) -> None:
         ensure_running(self._closing)
         if options.group and options.group.winner:
@@ -731,12 +741,7 @@ class NotificationManager:
         if (
             options.origin
             and options.origin.backup
-            and not any(
-                item.options.group is options.group
-                and item.options.origin
-                and not item.options.origin.backup
-                for item in self.acknowledgements.values()
-            )
+            and not self._has_active_primary(options.group)
         ):
             raise HomeAssistantError("Original alert is no longer active")
 
@@ -845,6 +850,34 @@ class NotificationManager:
             if late.key not in active and not (late.group and late.group.winner)
         ]
 
+    async def async_stop_alerts(
+        self, stops: list[tuple[AndroidTarget, str, str | None]]
+    ) -> list[bool]:
+        """Reserve selected sessions before waiting on individual phone locks."""
+        selected = {sid for _, _, sid in stops if sid}
+        sessions = [
+            item
+            for item in (
+                *self.acknowledgements.values(),
+                *self._pending_acknowledgements.values(),
+            )
+            if item.session_id in selected
+        ]
+        # Overlapping stop calls may be cancelled independently. Leave other
+        # primary phones free to escalate when stopping just one session.
+        for item in sessions:
+            item.stop_requests += 1
+        try:
+            return await asyncio.gather(
+                *(
+                    self.async_stop_acknowledgement(target, tag, session_id=sid)
+                    for target, tag, sid in stops
+                )
+            )
+        finally:
+            for item in sessions:
+                item.stop_requests -= 1
+
     async def async_stop_acknowledgement(
         self, target: AndroidTarget, tag: str, *, session_id: str | None = None
     ) -> bool:
@@ -937,7 +970,9 @@ class NotificationManager:
                     or (options.group and options.group.winner)
                 ):
                     return
-                if session.rescheduled.is_set():
+                # A stop can queue behind this reminder on the same lock.
+                # Yield the slot to it before sending or adding a backup.
+                if session.rescheduled.is_set() or session.stop_requests:
                     continue
                 now = time.time()
                 elapsed = (
@@ -1000,7 +1035,11 @@ class NotificationManager:
                 target, options, started_at=started_at, schedule_shift=shift
             )
         except Exception:  # noqa: BLE001 - a backup cannot interrupt primary repeats
-            if not self._closing and not (options.group and options.group.winner):
+            if (
+                not self._closing
+                and not (options.group and options.group.winner)
+                and self._has_active_primary(options.group)
+            ):
                 _LOGGER.warning(
                     "Could not dispatch a backup alert to %s",
                     target.device_name,

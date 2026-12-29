@@ -332,3 +332,101 @@ async def test_backup_requires_a_remaining_slot(household, invalid):
             **{"max_attempts": 2, **invalid},
         )
     assert not household.services.calls
+
+
+async def start_backup_alert(household, **selection):
+    response = await invoke(
+        household,
+        "notify_until_acknowledged",
+        **selection,
+        backup_device_id=["tablet"],
+        title="Door",
+        message="Open",
+        repeat_interval=60,
+        max_attempts=3,
+        backup_after=1,
+    )
+    manager = household.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
+    return response, manager, manager.acknowledgements[("android", response["tag"])]
+
+
+async def stop_backup_alert(household, **selection):
+    task = asyncio.create_task(
+        invoke(household, "stop_notify_until_acknowledged", **selection)
+    )
+    for _ in range(4):
+        await asyncio.sleep(0)
+    assert not task.done()
+    return task
+
+
+@pytest.mark.parametrize("by_group_id", [False, True])
+async def test_stop_prevents_backup_joining_while_waiting_for_a_reminder(
+    household, monkeypatch, by_group_id
+):
+    action, manager, first = await start_backup_alert(household, home_only=True)
+    selection = {"group_id": action["group_id"]} if by_group_id else {"home_only": True}
+    async with manager._ack_locks.get(first.key):
+        # The repeat is already queued on the lock when Stop takes its snapshot.
+        await advance(manager, monkeypatch, first.created_at + 61)
+        stop = await stop_backup_alert(household, **selection)
+    result = await stop
+    await asyncio.gather(*manager._requests)
+    assert result["devices"][0]["active_session_stopped"]
+    assert not (await invoke(household, "list_active_alerts"))["alerts"]
+    assert [call[2]["message"] for call in household.services.calls] == [
+        "Open",
+        "clear_notification",
+    ]
+
+
+async def test_stop_blocks_a_previously_scheduled_backup(
+    household, monkeypatch, caplog
+):
+    action, manager, first = await start_backup_alert(household, home_only=True)
+    backup_lock = manager._ack_locks.get(("tablet", action["tag"]))
+    await backup_lock.acquire()
+    try:
+        await advance(manager, monkeypatch, first.created_at + 61)
+        assert first.options.group.backup_started
+        async with manager._ack_locks.get(first.key):
+            stop = await stop_backup_alert(household, group_id=action["group_id"])
+            backup_lock.release()
+            await asyncio.wait_for(asyncio.gather(*manager._requests), timeout=2)
+        await stop
+        assert not manager.acknowledgements
+        assert all(call[1] != "mobile_app_tablet" for call in household.services.calls)
+        assert "Could not dispatch a backup alert" not in caplog.text
+    finally:
+        if backup_lock.locked():
+            backup_lock.release()
+
+
+async def test_stopping_one_primary_does_not_prevent_another_escalating(
+    household, monkeypatch
+):
+    _, manager, first = await start_backup_alert(
+        household, device_id=["android", "guest"]
+    )
+    async with manager._ack_locks.get(first.key):
+        stop = await stop_backup_alert(household, session_id=first.session_id)
+        await advance(manager, monkeypatch, first.created_at + 61)
+    await stop
+    active = await invoke(household, "list_active_alerts")
+    assert {item["device_id"] for item in active["alerts"]} == {"guest", "tablet"}
+
+
+async def test_cancelled_stops_do_not_disable_escalation(household, monkeypatch):
+    action, manager, first = await start_backup_alert(household, home_only=True)
+    async with manager._ack_locks.get(first.key):
+        stops = [
+            await stop_backup_alert(household, group_id=action["group_id"])
+            for _ in range(2)
+        ]
+        for stop in stops:
+            stop.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await stop
+    await advance(manager, monkeypatch, first.created_at + 61)
+    active = await invoke(household, "list_active_alerts")
+    assert {item["device_id"] for item in active["alerts"]} == {"android", "tablet"}
