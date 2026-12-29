@@ -659,6 +659,60 @@ async def _async_prompt(
     return {"devices": devices}
 
 
+def _backup_recipients(
+    hass: HomeAssistant, data: dict[str, Any], primary: list[AndroidTarget]
+) -> tuple[tuple[AndroidTarget, ...], list[dict[str, Any]]]:
+    """Snapshot backup registrations while keeping the primary alert independent."""
+    selection = {
+        "device_id": data.get("backup_device_id", []),
+        "person_entity_id": data.get("backup_person", []),
+    }
+    if not any(selection.values()):
+        return (), []
+    try:
+        ids = notification_recipients(hass, selection)
+    except vol.Invalid as err:
+        return (), [{"error": str(err)}]
+    selected = {target.device_id for target in primary}
+    targets, failures = _resolve_targets_independently(
+        hass, [key for key in ids if key not in selected], diagnostic=True
+    )
+    backups = []
+    for target in targets:
+        if target.wear_os:
+            failures.append(
+                {
+                    "device_id": target.device_id,
+                    "error": "Wear OS cannot acknowledge alerts",
+                }
+            )
+        else:
+            backups.append(target)
+    if not backups and not failures:
+        failures.append(
+            {"error": "Choose a backup phone outside the original recipients"}
+        )
+    return tuple(backups), failures
+
+
+def _validate_alert_options(data: dict[str, Any]) -> None:
+    if "snooze_label" in data and "snooze_duration" not in data:
+        raise vol.Invalid("Set a snooze duration to use a snooze label")
+    if data.get("snooze_duration") and data["max_attempts"] == MIN_ACK_ATTEMPTS:
+        raise vol.Invalid("Snooze requires at least two attempts")
+    backup = data.get("backup_person") or data.get("backup_device_id")
+    if data["max_attempts"] == MIN_ACK_ATTEMPTS and (
+        data.get("escalation_channel") or data["escalation_speech"] or backup
+    ):
+        raise vol.Invalid("Escalation requires at least two attempts")
+    if "backup_after" in data and (
+        not backup or data["backup_after"] >= data["max_attempts"]
+    ):
+        raise vol.Invalid(
+            "Choose a backup recipient and a threshold below maximum attempts"
+        )
+
+
 async def _async_notify_until_acknowledged(
     hass: HomeAssistant, call: ServiceCall
 ) -> dict[str, Any]:
@@ -667,16 +721,12 @@ async def _async_notify_until_acknowledged(
     targets, devices = _resolve_targets_independently(
         hass, notification_recipients(hass, data)
     )
-    if "snooze_label" in data and "snooze_duration" not in data:
-        raise vol.Invalid("Set a snooze duration to use a snooze label")
-    if data.get("snooze_duration") and data["max_attempts"] == MIN_ACK_ATTEMPTS:
-        raise vol.Invalid("Snooze requires at least two attempts")
-    if data["max_attempts"] == MIN_ACK_ATTEMPTS and (
-        data.get("escalation_channel") or data["escalation_speech"]
-    ):
-        raise vol.Invalid("Escalation requires at least two attempts")
+    _validate_alert_options(data)
     if not targets:
         return {"devices": []}
+    backups, backup_errors = _backup_recipients(hass, data, targets)
+    if backup_errors:
+        _LOGGER.warning("Backup selection incomplete. Check the alert response.")
     origin = AlertOrigin(uuid4().hex, recipient_key(dict(call.data)), "tag" not in data)
     options = AcknowledgementOptions(
         title=data["title"],
@@ -693,7 +743,13 @@ async def _async_notify_until_acknowledged(
         if data.get("snooze_duration")
         else None,
         snooze_label=data.get("snooze_label"),
-        group=ResponseGroup(origin.group_id) if data["first_response_wins"] else None,
+        backup_targets=backups,
+        backup_after=data.get("backup_after", data["max_attempts"] - 1)
+        if backups
+        else 0,
+        group=ResponseGroup(origin.group_id)
+        if data["first_response_wins"] or backups
+        else None,
         repeat_interval=data["repeat_interval"].total_seconds(),
         max_attempts=data["max_attempts"],
     )
@@ -724,7 +780,17 @@ async def _async_notify_until_acknowledged(
             translation_key="dispatch_failed",
             translation_placeholders={"devices": _failure_device_names(devices)},
         )
-    return {"devices": devices, "tag": options.tag, "group_id": origin.group_id}
+    return {
+        "devices": devices,
+        "tag": options.tag,
+        "group_id": origin.group_id,
+        **({"backup_errors": backup_errors} if backup_errors else {}),
+        **(
+            {"backup_device_ids": [target.device_id for target in backups]}
+            if backups
+            else {}
+        ),
+    }
 
 
 async def _async_list_active_alerts(
@@ -1184,6 +1250,13 @@ def _register_notification_services(hass: HomeAssistant) -> None:
                 vol.Optional("resume_after_restart", default=False): cv.boolean,
                 vol.Optional("clear_on_expiry", default=False): cv.boolean,
                 vol.Optional("first_response_wins", default=False): cv.boolean,
+                vol.Optional("backup_person"): vol.All(
+                    cv.entities_domain("person"), vol.Length(min=1)
+                ),
+                vol.Optional("backup_device_id"): _device_ids,
+                vol.Optional("backup_after"): vol.All(
+                    vol.Coerce(int), vol.Range(min=1, max=MAX_ACK_ATTEMPTS - 1)
+                ),
                 vol.Optional("escalation_channel"): _non_empty,
                 vol.Optional("snooze_duration"): _ack_repeat_interval,
                 vol.Optional("snooze_label"): _action_label,

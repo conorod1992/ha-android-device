@@ -17,6 +17,7 @@ from custom_components.android_device_control.device import AndroidTarget
 from custom_components.android_device_control.notifications import NotificationManager
 
 from .mobile_app import register_routes
+from .test_escalation import advance
 from .test_notifications import FakeStore
 from .test_services import FakeBus, FakeServices
 
@@ -266,3 +267,68 @@ async def test_stop_matches_snapshot_after_reload_without_persisting_person(
     assert stopped["devices"][0]["session_id"] == initial["devices"][0]["session_id"]
     assert household.services.calls[-1][2]["message"] == "clear_notification"
     assert not (await invoke(household, "list_active_alerts"))["alerts"]
+
+
+async def test_select_backup_person_and_stop_all_original_recipients(
+    household, monkeypatch
+):
+    action = await invoke(
+        household,
+        "notify_until_acknowledged",
+        home_only=True,
+        backup_person="person.bob",
+        backup_device_id=["android", "tablet"],
+        title="Door",
+        message="Open",
+        repeat_interval=60,
+        max_attempts=2,
+        escalation_channel="Loud",
+    )
+    assert action["backup_device_ids"] == ["tablet"]
+    manager = household.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
+    first = next(iter(manager.acknowledgements.values()))
+    await advance(manager, monkeypatch, first.created_at + 61)
+    listing = await invoke(household, "list_active_alerts")
+    assert listing["count"] == 2
+    assert {item["device_id"] for item in listing["alerts"] if item["backup"]} == {
+        "tablet"
+    }
+    assert household.services.calls[-1][2]["data"]["channel"] == "Loud"
+    household.states.is_state = lambda *_: False
+    stopped = await invoke(household, "stop_notify_until_acknowledged", home_only=True)
+    assert len(stopped["devices"]) == 2
+    assert not manager.acknowledgements
+
+
+async def test_missing_backup_does_not_silence_primary(household):
+    result = await invoke(
+        household,
+        "notify_until_acknowledged",
+        device_id="android",
+        title="Door",
+        message="Open",
+        backup_person="person.unknown",
+    )
+    assert result["backup_errors"]
+    assert result["devices"][0]["dispatched"]
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"backup_after": 1},
+        {"backup_device_id": "tablet", "backup_after": 2},
+        {"backup_person": "person.bob", "max_attempts": 1},
+    ],
+)
+async def test_backup_requires_a_remaining_slot(household, invalid):
+    with pytest.raises(ServiceValidationError):
+        await invoke(
+            household,
+            "notify_until_acknowledged",
+            device_id="android",
+            title="T",
+            message="M",
+            **{"max_attempts": 2, **invalid},
+        )
+    assert not household.services.calls

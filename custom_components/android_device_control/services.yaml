@@ -865,6 +865,15 @@ notify_until_acknowledged:
         resume_after_restart: {default: false, selector: {boolean: {}}}
         snooze_duration: {selector: {duration: {enable_day: false}}}
         snooze_label: {selector: {text: {}}}
+        backup_person:
+          selector:
+            entity:
+              domain: person
+              multiple: true
+        backup_device_id: *recipient_device
+        backup_after:
+          selector:
+            number: {min: 1, max: 19, mode: box}
         escalation_channel: {selector: {text: {}}}
         escalation_speech: {default: false, selector: {boolean: {}}}
         channel:

@@ -91,6 +91,10 @@ def describe_alert(
             and active.next_due < active.expires_at
         ):
             result["next_attempt_at"] = _utc(active.next_due)
+        if options.backup_targets and options.group:
+            result["backup_count"] = len(options.backup_targets)
+            result["backup_after"] = options.backup_after
+            result["backup_started"] = options.group.backup_started
         if active.snoozed:
             result["status"] = "snoozed"
             result["snoozed_until"] = _utc(active.next_due)

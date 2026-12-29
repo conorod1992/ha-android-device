@@ -102,7 +102,9 @@ async def test_official_cloud_transform_round_trip(monkeypatch):
     finder = FindPhoneManager(hass, recorder.send)
     await finder.async_start(PHONE, options(sound_mode="tts", flashlight=True))
     await finder.async_shutdown()
-    await manager.async_start_acknowledgement(PHONE, ack_options(repeat_interval=300, snooze_duration=600))
+    await manager.async_start_acknowledgement(
+        PHONE, ack_options(repeat_interval=300, snooze_duration=600)
+    )
     await manager.async_stop_acknowledgement(PHONE, "door")
     await manager.async_deliver_display(
         PHONE,

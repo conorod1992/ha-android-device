@@ -7,6 +7,7 @@ import logging
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine
+from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 from typing import Any
@@ -659,6 +660,17 @@ class NotificationManager:
         ensure_running(self._closing)
         if options.group and options.group.winner:
             raise HomeAssistantError("Alert already acknowledged")
+        if (
+            options.origin
+            and options.origin.backup
+            and not any(
+                item.options.group is options.group
+                and item.options.origin
+                and not item.options.origin.backup
+                for item in self.acknowledgements.values()
+            )
+        ):
+            raise HomeAssistantError("Original alert is no longer active")
 
     async def async_start_acknowledgement(
         self,
@@ -672,6 +684,23 @@ class NotificationManager:
         async with self._ack_locks.get(key):
             self._ensure_alert_open(options)
             old = self.acknowledgements.get(key)
+            if (
+                options.origin
+                and options.origin.backup
+                and (
+                    old
+                    or any(
+                        item.key == key for item in self.stale_acknowledgements.values()
+                    )
+                    or any(
+                        (item.target.device_id, item.display_tag) == key
+                        for item in self.prompts.values()
+                    )
+                )
+            ):
+                raise HomeAssistantError(
+                    "Backup tag already belongs to another notification"
+                )
             # Other tags can be awaiting their first dispatch. Reserve their
             # slots too, counting replacements of active tags only once.
             if old is None:
@@ -863,8 +892,54 @@ class NotificationManager:
                 session.attempts_sent += 1
                 await self._async_save()
 
+    def _schedule_backups(self, session: AcknowledgementSession) -> None:
+        """Reserve one escalation across all primaries before yielding to a send."""
+        options = session.options
+        group, origin = options.group, options.origin
+        if (
+            not group
+            or group.winner
+            or group.backup_started
+            or not origin
+            or not options.backup_targets
+            or session.next_slot < options.backup_after
+        ):
+            return
+        group.backup_started = True
+        remaining = options.max_attempts - session.next_slot
+        # A backup joins only the remaining slots. Never inherit recursive
+        # escalation or permission to broadcast speech on a different phone.
+        backup = replace(
+            options,
+            origin=replace(origin, backup=True),
+            max_attempts=remaining,
+            backup_targets=(),
+            backup_after=0,
+            escalation_speech=False,
+            channel=(options.escalation_channel or options.channel)
+            if remaining == 1
+            else options.channel,
+        )
+        for target in options.backup_targets:
+            self._background(self._async_join_backup(target, backup))
+
+    async def _async_join_backup(
+        self, target: AndroidTarget, options: AcknowledgementOptions
+    ) -> None:
+        """Acquire the backup's own lock without delaying a primary reminder."""
+        try:
+            await self.async_start_acknowledgement(target, options)
+        except Exception:  # noqa: BLE001 - a backup cannot interrupt primary repeats
+            if not self._closing and not (options.group and options.group.winner):
+                _LOGGER.warning(
+                    "Could not dispatch a backup alert to %s",
+                    target.device_name,
+                    exc_info=True,
+                )
+
     async def _async_repeat_once(self, session: AcknowledgementSession) -> None:
         options = session.options
+        self._schedule_backups(session)
         final = session.next_slot == options.max_attempts - 1
         try:
             await self._send_acknowledgement_attempt(session, final=final)

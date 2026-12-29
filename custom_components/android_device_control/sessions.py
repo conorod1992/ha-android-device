@@ -27,6 +27,7 @@ class ResponseGroup:
     group_id: str = field(default_factory=lambda: uuid4().hex)
     winner: str | None = None
     transient: bool = False
+    backup_started: bool = False
     deliveries: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def claim(self, session_id: str) -> bool:
@@ -120,6 +121,8 @@ class AcknowledgementOptions:
     escalation_speech: bool = False
     snooze_duration: float | None = None
     snooze_label: str | None = None
+    backup_targets: tuple[AndroidTarget, ...] = ()
+    backup_after: int = 0
     origin: AlertOrigin | None = None
     group: ResponseGroup | None = None
 
@@ -298,6 +301,11 @@ def ack_to_dict(session: AcknowledgementSession) -> dict[str, Any]:
             "snooze_label": options.snooze_label,
             "schedule_shift": session.schedule_shift,
             "snoozed": session.snoozed,
+            "backup_targets": [
+                target_to_dict(target) for target in options.backup_targets
+            ],
+            "backup_after": options.backup_after,
+            "backup_started": bool(options.group and options.group.backup_started),
         }
     return data
 
@@ -321,6 +329,28 @@ def _string(item: dict[str, Any], key: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError("Expected nonempty string")
     return value
+
+
+def _restore_backups(
+    data: dict[str, Any], stale: StaleAcknowledgement, limit: int
+) -> tuple[AndroidTarget, ...]:
+    """Never start a second escalation from a backup or an ungrouped record."""
+    targets = data.get("backup_targets")
+    if not targets:
+        return ()
+    if (
+        not isinstance(targets, list)
+        or not stale.origin
+        or stale.origin.backup
+        or not stale.group
+        or stale.group.group_id != stale.origin.group_id
+        or not 1 <= int(data["backup_after"]) < limit
+    ):
+        raise ValueError("Invalid escalation settings")
+    backups = tuple(target_from_dict(target) for target in targets)
+    if len({item.device_id for item in (*backups, stale.target)}) != len(backups) + 1:
+        raise ValueError("Duplicate escalation target")
+    return backups
 
 
 def restore_acknowledgement(
@@ -376,8 +406,11 @@ def restore_acknowledgement(
         and (duration or not (shift or data.get("snoozed")))
     ):
         raise ValueError("Invalid saved alert schedule")
+    backups = _restore_backups(data, stale, limit)
     options = AcknowledgementOptions(
         title=_string(data, "title"),
+        backup_targets=backups,
+        backup_after=int(data["backup_after"]) if backups else 0,
         message=message,
         tag=stale.tag,
         channel=_string(data, "channel"),
@@ -397,6 +430,10 @@ def restore_acknowledgement(
         group=stale.group,
         origin=stale.origin,
     )
+    if stale.group and (
+        data.get("backup_started") is True or (stale.origin and stale.origin.backup)
+    ):
+        stale.group.backup_started = True
     return AcknowledgementSession(
         target=stale.target,
         session_id=stale.session_id,
