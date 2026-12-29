@@ -1,5 +1,6 @@
 """Exercise recipient expansion before dispatch, including shared logins."""
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -8,10 +9,12 @@ from homeassistant.core import ServiceCall, State
 from homeassistant.exceptions import ServiceValidationError
 
 from custom_components.android_device_control import recipients, services
-from custom_components.android_device_control.const import DOMAIN
+from custom_components.android_device_control.const import DATA_NOTIFICATION_MANAGER, DOMAIN
+from custom_components.android_device_control.notifications import NotificationManager
 from custom_components.android_device_control.device import AndroidTarget
 
 from .mobile_app import register_routes
+from .test_notifications import FakeStore
 from .test_services import FakeBus, FakeServices
 
 
@@ -70,6 +73,9 @@ async def household(monkeypatch):
             is_state=lambda key, state: people[key].state == state,
         ),
     )
+    hass.async_create_background_task = lambda coro, name: asyncio.create_task(
+        coro, name=name
+    )
     register_routes(hass, *services.resolve_android_targets(hass, list(devices)))
     services.async_register_services(hass)
     yield hass
@@ -107,11 +113,14 @@ async def test_presence_applies_to_the_entire_selection(household):
         {},
         {"person_entity_id": "person.missing"},
         {"area_id": "garage"},
-        {"area_id": "lounge", "home_only": True},
-        {"person_entity_id": "person.bob", "home_only": True},
+        {"area_id": "missing", "home_only": True},
+        {"person_entity_id": "person.missing", "home_only": True},
+        {"device_id": "missing", "home_only": True},
     ):
         with pytest.raises(ServiceValidationError):
             await send(household, **fields)
+    assert await send(household, area_id="lounge", home_only=True) == []
+    assert await send(household, person_entity_id="person.bob", home_only=True) == []
     assert len(household.services.calls) == 2
 
 
@@ -122,3 +131,126 @@ async def test_empty_filters_never_widen_into_a_broadcast(household):
     with pytest.raises(vol.Invalid):
         household.services.schemas["find_phone"]({"home_only": True})
     assert not household.services.calls
+
+
+async def invoke(hass, name, **kwargs):
+    data = hass.services.schemas[name](kwargs)
+    return await hass.services.handlers[name](ServiceCall(hass, DOMAIN, name, data))
+
+
+@pytest.mark.parametrize(
+    ("action", "options"),
+    [
+        ("notify", {"message": "M"}),
+        ("notify_urgent", {"message": "M", "confirm_delivery": True}),
+        ("notify_until_acknowledged", {"message": "M", "title": "T"}),
+        ("ask_yes_no", {"message": "M", "title": "T"}),
+        ("ask_and_wait", {"message": "M", "title": "T"}),
+        ("test_phone", {}),
+        ("stop_notify_until_acknowledged", {"tag": "door"}),
+        ("clear_notification", {"tag": "door"}),
+    ],
+)
+async def test_empty_home_is_a_successful_no_op(household, action, options):
+    household.states.is_state = lambda *_: False
+    result = await invoke(household, action, home_only=True, **options)
+    if action == "clear_notification":
+        assert result is None
+    elif action == "ask_and_wait":
+        assert result == {"status": "no_recipients", "devices": []}
+    else:
+        assert result == {"devices": []}
+    assert not household.services.calls
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        {"home_only": True},
+        {"person_entity_id": "person.alice", "home_only": True},
+        {"area_id": "kitchen", "home_only": True},
+    ],
+)
+async def test_stop_matches_original_selection_without_contacting_arrivals(
+    household, selection
+):
+    initial = await invoke(
+        household, "notify_until_acknowledged", title="T", message="M", **selection
+    )
+    household.states.is_state = lambda key, _: key == "person.bob"
+    stopped = await invoke(household, "stop_notify_until_acknowledged", **selection)
+    assert [item["device_id"] for item in stopped["devices"]] == ["android"]
+    assert stopped["devices"][0]["active_session_stopped"]
+    assert household.services.calls[-1][2]["data"]["tag"] == initial["tag"]
+    assert not (await invoke(household, "list_active_alerts"))["alerts"]
+
+
+async def test_generated_alert_batch_and_precise_stop(household):
+    start, stop = "notify_until_acknowledged", "stop_notify_until_acknowledged"
+    kwargs = {
+        "device_id": ["android", "tablet"],
+        "title": "Private",
+        "message": "Private alert",
+    }
+    water = await invoke(household, start, **kwargs)
+    parcel = await invoke(household, start, **kwargs)
+    assert water["tag"] != parcel["tag"]
+    assert len({item["session_id"] for item in water["devices"]}) == 2
+    assert {item["group_id"] for item in water["devices"]} == {water["group_id"]}
+    listing = await invoke(household, "list_active_alerts")
+    assert listing["count"] == 4
+    for private in ("Private", "action_token", "webhook", "notify_service"):
+        assert private not in str(listing)
+    assert all(
+        item["attempts"] == 1 and item["status"] == "repeating"
+        for item in listing["alerts"]
+    )
+    with pytest.raises(ServiceValidationError, match="Several alerts"):
+        await invoke(household, stop, device_id="android")
+    with pytest.raises(ServiceValidationError, match="alone"):
+        await invoke(household, stop, group_id=water["group_id"], tag=parcel["tag"])
+    await invoke(household, stop, session_id=water["devices"][0]["session_id"])
+    await invoke(household, stop, group_id=parcel["group_id"])
+    assert (await invoke(household, stop, group_id=parcel["group_id"]))["devices"] == []
+    listing = await invoke(household, "list_active_alerts")
+    assert listing["count"] == 1
+    assert listing["alerts"][0]["tag"] == water["tag"]
+    assert listing["alerts"][0]["device_id"] == "tablet"
+    assert (await invoke(household, stop, device_id="tablet"))["devices"][0][
+        "active_session_stopped"
+    ]
+
+
+async def test_old_id_cannot_stop_explicit_same_tag_replacement(household):
+    kwargs = {"device_id": "android", "title": "T", "message": "M", "tag": "door"}
+    old = await invoke(household, "notify_until_acknowledged", **kwargs)
+    new = await invoke(household, "notify_until_acknowledged", **kwargs)
+    result = await invoke(
+        household, "stop_notify_until_acknowledged", group_id=old["group_id"]
+    )
+    assert result["devices"] == []
+    listing = await invoke(household, "list_active_alerts")
+    assert [item["group_id"] for item in listing["alerts"]] == [new["group_id"]]
+    assert len(household.services.calls) == 2
+
+@pytest.mark.parametrize("resume", [False, True])
+async def test_stop_matches_snapshot_after_reload_without_persisting_person(household, resume):
+    manager = household.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
+    store = manager._store = FakeStore()
+    selection = {"person_entity_id":"person.alice","home_only":True}
+    initial = await invoke(household,"notify_until_acknowledged",
+        title="T",message="M", resume_after_restart=resume, **selection)
+    await manager.async_shutdown()
+    assert "person.alice" not in str(store.data)
+    household.states.is_state = lambda *_: False
+    household.bus.async_fire = lambda *_args, **_kwargs: None
+    household.data[DOMAIN][DATA_NOTIFICATION_MANAGER] = NotificationManager(
+        household, manager._send,store
+    )
+    listing = await invoke(household,"list_active_alerts")
+    assert listing["count"] == 1
+    assert listing["alerts"][0]["status"] == ("repeating" if resume else "retained")
+    stopped = await invoke(household,"stop_notify_until_acknowledged",**selection)
+    assert stopped["devices"][0]["session_id"] == initial["devices"][0]["session_id"]
+    assert household.services.calls[-1][2]["message"] == "clear_notification"
+    assert not (await invoke(household,"list_active_alerts"))["alerts"]

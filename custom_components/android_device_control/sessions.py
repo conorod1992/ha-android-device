@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any
 from uuid import uuid4
 
@@ -89,6 +89,16 @@ class ConfirmationSession:
 
 
 @dataclass(frozen=True, slots=True)
+class AlertOrigin:
+    """Identify one action invocation independently of first-answer behavior."""
+
+    group_id: str
+    selection: str
+    generated_tag: bool
+    backup: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class AcknowledgementOptions:
     """Validated options for a managed notification."""
 
@@ -103,6 +113,7 @@ class AcknowledgementOptions:
     resume_after_restart: bool = False
     escalation_channel: str | None = None
     escalation_speech: bool = False
+    origin: AlertOrigin | None = None
     group: ResponseGroup | None = None
 
 
@@ -138,6 +149,14 @@ class StaleAcknowledgement:
     created_at: float
     group: ResponseGroup | None = None
     restored: bool = True
+    origin: AlertOrigin | None = None
+
+    @property
+    def group_id(self) -> str | None:
+        """Expose a batch ID even when each phone acknowledges independently."""
+        if self.origin:
+            return self.origin.group_id
+        return self.group.group_id if self.group else None
 
     @property
     def key(self) -> tuple[str, str]:
@@ -156,6 +175,7 @@ class StaleAcknowledgement:
             session.created_at,
             session.options.group,
             restored=False,
+            origin=session.options.origin,
         )
 
 
@@ -241,6 +261,7 @@ def stale_ack_to_dict(stale: StaleAcknowledgement) -> dict[str, Any]:
         "attempts_sent": stale.attempts_sent,
         "created_at": stale.created_at,
         "group_id": stale.group.group_id if stale.group else None,
+        "origin": asdict(stale.origin) if stale.origin else None,
     }
 
 
@@ -255,7 +276,16 @@ def restore_acknowledgement(
     item: dict[str, Any], groups: dict[str, ResponseGroup], cutoff: float
 ) -> AcknowledgementSession | StaleAcknowledgement:
     """Discard damaged or expired sessions before scheduling any work."""
+    origin = item.get("origin")
     stale = StaleAcknowledgement(
+        origin=AlertOrigin(
+            group_id=_string(origin, "group_id"),
+            selection=_string(origin, "selection"),
+            generated_tag=origin.get("generated_tag") is True,
+            backup=origin.get("backup") is True,
+        )
+        if isinstance(origin, dict)
+        else None,
         target=target_from_dict(item["target"]),
         session_id=_string(item, "session_id"),
         action_token=_string(item, "action_token"),
@@ -302,6 +332,7 @@ def restore_acknowledgement(
         else None,
         escalation_speech=data.get("escalation_speech") is True,
         group=stale.group,
+        origin=stale.origin,
     )
     return AcknowledgementSession(
         target=stale.target,

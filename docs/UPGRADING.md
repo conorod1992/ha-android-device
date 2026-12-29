@@ -4,6 +4,10 @@
 
 Urgent notifications now queue in cloud push for one hour by default. Use `expires_after` to choose a different window, or `data: {ttl: 0}` for immediate-only requests. Each repeating alert attempt can wait for one interval. Notification clears can queue for up to 24 hours. Review [delivery and tag reuse](COMPATIBILITY.md) if you reuse tags across automations.
 
+A missing alert tag now creates a unique alert. If you rely on the same automation replacing its last alert, give it an explicit `tag`. Existing automations with the old explicit `android_device_control_acknowledgement` tag keep replacing each other until you change or remove that field. Use `list_active_alerts` to look up IDs. A stop using the original dynamic selection matches the saved recipients of alerts started with 3.1. Use explicit device and tag for older alerts.
+
+When the only reason for an empty selection is `home_only`, notification actions now skip sending and allow the script to continue. `ask_and_wait` returns `status: no_recipients` immediately.
+
 ## From 2.x to 3.0
 
 Upgrade in place. Keep your existing Mobile App registrations and Android Device Control entry. You do not need to recreate the integration or map notify services. Dashboard entities are off by default. The [Find phone card](FIND_PHONE_CARD.md) appears in the card picker independently. Refresh your dashboard after upgrading. Existing dashboard layouts stay unchanged.

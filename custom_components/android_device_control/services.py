@@ -10,6 +10,7 @@ from datetime import timedelta
 from functools import partial
 from math import ceil
 from typing import Any
+from uuid import uuid4
 
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
@@ -17,6 +18,7 @@ from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 
+from .alert_index import describe_alert, select_alerts
 from .apps import packages_for, resolve_app
 from .audio import volume_level
 from .commands import (
@@ -96,9 +98,9 @@ from .notifications import (
     async_remove_notification_manager,
     get_notification_manager,
 )
-from .recipients import notification_recipients
+from .recipients import notification_recipients, recipient_key
 from .runtime import DISPATCH_CONTEXT
-from .sessions import ResponseGroup
+from .sessions import AlertOrigin, ResponseGroup
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -385,7 +387,7 @@ def _resolve_targets_independently(
                     "error": str(err),
                 }
             )
-    if not targets and not diagnostic:
+    if unique_ids and not targets and not diagnostic:
         raise ServiceValidationError(
             translation_domain=DOMAIN,
             translation_key="targets_unavailable",
@@ -530,12 +532,17 @@ async def _async_test_phone(hass: HomeAssistant, call: ServiceCall) -> dict[str,
 
 async def _async_ask_and_wait(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any]:
     """Listen before sending and return the first answer to this script only."""
+    selected = notification_recipients(hass, dict(call.data))
+    if not selected:
+        return {"status": "no_recipients", "devices": []}
     group = ResponseGroup(transient=True)
     manager = get_notification_manager(hass, partial(_async_send, hass))
     timeout = call.data["timeout"].total_seconds()
     try:
         result = await manager.async_wait_for_response(
-            group.group_id, partial(_async_prompt, hass, call, group=group), timeout
+            group.group_id,
+            partial(_async_prompt, hass, call, group=group, selected=selected),
+            timeout,
         )
         return {"group_id": group.group_id, **result}
     finally:
@@ -558,12 +565,16 @@ def _prompt_actions(service: str, data: dict[str, Any]) -> list[dict[str, str]]:
 
 
 async def _async_prompt(
-    hass: HomeAssistant, call: ServiceCall, *, group: ResponseGroup | None = None
+    hass: HomeAssistant,
+    call: ServiceCall,
+    *,
+    group: ResponseGroup | None = None,
+    selected: list[str] | None = None,
 ) -> dict[str, Any]:
     """Dispatch independently, optionally sharing a single response group."""
     data = dict(call.data)
     targets, devices = _resolve_targets_independently(
-        hass, notification_recipients(hass, data)
+        hass, selected if selected is not None else notification_recipients(hass, data)
     )
     service = call.service
     if service == SERVICE_ASK_AND_WAIT:
@@ -617,7 +628,7 @@ async def _async_prompt(
             if group:
                 item["group_id"] = group.group_id
         devices.append(item)
-    if not any(item["dispatched"] for item in devices):
+    if devices and not any(item["dispatched"] for item in devices):
         raise HomeAssistantError(
             translation_domain=DOMAIN,
             translation_key="dispatch_failed",
@@ -638,17 +649,21 @@ async def _async_notify_until_acknowledged(
         data.get("escalation_channel") or data["escalation_speech"]
     ):
         raise vol.Invalid("Escalation requires at least two attempts")
+    if not targets:
+        return {"devices": []}
+    origin = AlertOrigin(uuid4().hex, recipient_key(dict(call.data)), "tag" not in data)
     options = AcknowledgementOptions(
         title=data["title"],
         message=data["message"],
-        tag=data["tag"],
+        tag=data.get("tag", f"adc_alert_{origin.group_id}"),
+        origin=origin,
         channel=data["channel"],
         acknowledgement_label=data["acknowledgement_label"],
         clear_on_expiry=data["clear_on_expiry"],
         resume_after_restart=data["resume_after_restart"],
         escalation_channel=data.get("escalation_channel"),
         escalation_speech=data["escalation_speech"],
-        group=ResponseGroup() if data["first_response_wins"] else None,
+        group=ResponseGroup(origin.group_id) if data["first_response_wins"] else None,
         repeat_interval=data["repeat_interval"].total_seconds(),
         max_attempts=data["max_attempts"],
     )
@@ -666,41 +681,75 @@ async def _async_notify_until_acknowledged(
         if isinstance(result, BaseException):
             item["error"] = str(result)
         else:
-            item.update({"session_id": result.session_id, "attempt": 1})
-            if options.group:
-                item["group_id"] = options.group.group_id
+            item.update(
+                session_id=result.session_id,
+                attempt=1,
+                tag=options.tag,
+                group_id=origin.group_id,
+            )
         devices.append(item)
-    if not any(item["dispatched"] for item in devices):
+    if devices and not any(item["dispatched"] for item in devices):
         raise HomeAssistantError(
             translation_domain=DOMAIN,
             translation_key="dispatch_failed",
             translation_placeholders={"devices": _failure_device_names(devices)},
         )
-    return {"devices": devices}
+    return {"devices": devices, "tag": options.tag, "group_id": origin.group_id}
+
+
+async def _async_list_active_alerts(
+    hass: HomeAssistant, _call: ServiceCall
+) -> dict[str, Any]:
+    """List unacknowledged alerts, including retained buttons after expiry."""
+    manager = get_notification_manager(hass, partial(_async_send, hass))
+    records = await manager.async_alert_records()
+    alerts = [
+        describe_alert(item, manager.acknowledgements.get(item.key)) for item in records
+    ]
+    return {"count": len(alerts), "alerts": alerts}
 
 
 async def _async_stop_notify_until_acknowledged(
     hass: HomeAssistant, call: ServiceCall
 ) -> dict[str, Any]:
-    """Stop selected managed sessions with restart-safe tag clearing."""
+    """Stop only original recipients, even after their presence has changed."""
     data = dict(call.data)
-    targets, resolution_failures = _resolve_targets_independently(
-        hass, notification_recipients(hass, data)
-    )
     manager = get_notification_manager(hass, partial(_async_send, hass))
+    records = select_alerts(await manager.async_alert_records(), data)
+    stops = [(item.target, item.tag, item.session_id) for item in records]
+    failures = []
+    # Preserve the explicit device/tag clear for old alerts whose metadata
+    # has aged out. Never apply this fallback to dynamic recipients or IDs.
+    if (
+        data.get("device_id")
+        and data.get("tag")
+        and not any(data.get(k) for k in ("person_entity_id", "area_id", "home_only"))
+    ):
+        matched = {item.target.device_id for item in records}
+        missing = [key for key in data["device_id"] if key not in matched]
+        if missing:
+            targets, failures = _resolve_targets_independently(
+                hass, missing, diagnostic=bool(records)
+            )
+            stops.extend((target, data["tag"], None) for target in targets)
     stopped = await asyncio.gather(
-        *(manager.async_stop_acknowledgement(target, data["tag"]) for target in targets)
+        *(
+            manager.async_stop_acknowledgement(target, tag, session_id=sid)
+            for target, tag, sid in stops
+        )
     )
     return {
-        "devices": resolution_failures
+        "devices": failures
         + [
             {
                 "device_id": target.device_id,
                 "device_name": target.device_name,
+                "tag": tag,
+                "session_id": sid,
                 "stop_requested": True,
                 "active_session_stopped": was_active,
             }
-            for target, was_active in zip(targets, stopped, strict=True)
+            for (target, tag, sid), was_active in zip(stops, stopped, strict=True)
         ]
     }
 
@@ -740,7 +789,7 @@ def _check_dispatch(
     """Report partial failures and fail the action if no device received a dispatch."""
     dispatch_failures = _result_failures(targets, results)
     failures = resolution_failures + dispatch_failures
-    if len(dispatch_failures) == len(targets):
+    if failures and len(dispatch_failures) == len(targets):
         device_names = _failure_device_names(failures)
         _LOGGER.warning(
             "Android command %s failed for %s",
@@ -837,7 +886,7 @@ async def _async_find_phone(hass: HomeAssistant, call: ServiceCall) -> None:
     )
     dispatch_failures = _result_failures(targets, results)
     failures = resolution_failures + dispatch_failures
-    if len(dispatch_failures) == len(targets):
+    if failures and len(dispatch_failures) == len(targets):
         device_names = _failure_device_names(failures)
         _LOGGER.warning("Find Phone could not start for %s", device_names)
         raise HomeAssistantError(
@@ -1097,7 +1146,7 @@ def _register_notification_services(hass: HomeAssistant) -> None:
             {
                 vol.Required("title"): _non_empty,
                 vol.Required("message"): _notification_message,
-                vol.Optional("tag", default=DEFAULT_ACK_NOTIFICATION_TAG): _non_empty,
+                vol.Optional("tag"): _non_empty,
                 vol.Optional("resume_after_restart", default=False): cv.boolean,
                 vol.Optional("clear_on_expiry", default=False): cv.boolean,
                 vol.Optional("first_response_wins", default=False): cv.boolean,
@@ -1123,10 +1172,21 @@ def _register_notification_services(hass: HomeAssistant) -> None:
     )
     _register_action(
         hass,
+        SERVICE_LIST_ACTIVE_ALERTS,
+        partial(_async_list_active_alerts, hass),
+        schema=vol.Schema({}, extra=vol.PREVENT_EXTRA),
+        supports_response=SupportsResponse.ONLY,
+    )
+    _register_action(
+        hass,
         SERVICE_STOP_NOTIFY_UNTIL_ACKNOWLEDGED,
         partial(_async_stop_notify_until_acknowledged, hass),
         schema=_recipient_schema(
-            {vol.Optional("tag", default=DEFAULT_ACK_NOTIFICATION_TAG): _non_empty}
+            {
+                vol.Optional("tag"): _non_empty,
+                vol.Optional("session_id"): _non_empty,
+                vol.Optional("group_id"): _non_empty,
+            }
         ),
         supports_response=SupportsResponse.OPTIONAL,
     )

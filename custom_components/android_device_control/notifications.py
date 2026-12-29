@@ -710,16 +710,44 @@ class NotificationManager:
                 changed = True
         return changed
 
-    async def async_stop_acknowledgement(self, target: AndroidTarget, tag: str) -> bool:
+    async def async_alert_records(self) -> list[StaleAcknowledgement]:
+        """Snapshot addressable alerts, including retained late buttons."""
+        await self._async_ensure_loaded()
+        if self._prune_expired():
+            await self._async_save()
+        active = {**self.acknowledgements}
+        active.update(
+            (item.key, item) for item in self._pending_acknowledgements.values()
+        )
+        return [
+            StaleAcknowledgement.from_session(item)
+            for item in active.values()
+            if not (item.options.group and item.options.group.winner)
+        ] + [
+            late
+            for late in self.stale_acknowledgements.values()
+            if late.key not in active and not (late.group and late.group.winner)
+        ]
+
+    async def async_stop_acknowledgement(
+        self, target: AndroidTarget, tag: str, *, session_id: str | None = None
+    ) -> bool:
         """Stop an alert without clearing a question that now owns its tag."""
         await self._async_ensure_loaded()
         async with self._ack_locks.get((target.device_id, tag)):
             ensure_running(self._closing)
             session = self.acknowledgements.get((target.device_id, tag))
             if session is not None:
+                if session_id and session.session_id != session_id:
+                    return False
                 return await self._async_stop_acknowledgement_locked(
                     session, clear=True
                 )
+            if session_id and not any(
+                item.key == (target.device_id, tag) and item.session_id == session_id
+                for item in self.stale_acknowledgements.values()
+            ):
+                return False
             if any(
                 item.target.device_id == target.device_id and item.display_tag == tag
                 for item in self.prompts.values()
@@ -840,7 +868,7 @@ class NotificationManager:
                 "tag": stale.tag,
                 "attempts": stale.attempts_sent,
                 "reason": reason,
-                **({"group_id": stale.group.group_id} if stale.group else {}),
+                **({"group_id": stale.group_id} if stale.group_id else {}),
             },
             context=DISPATCH_CONTEXT.get(),
         )
@@ -1103,7 +1131,7 @@ class NotificationManager:
                 "session_id": late.session_id,
                 "tag": late.tag,
                 "attempts": late.attempts_sent,
-                **({"group_id": late.group.group_id} if late.group else {}),
+                **({"group_id": late.group_id} if late.group_id else {}),
                 **({"reconciled_after_restart": True} if late.restored else {}),
             },
             context=DISPATCH_CONTEXT.get(),

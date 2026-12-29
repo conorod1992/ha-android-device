@@ -236,6 +236,7 @@ The integration includes friendly actions for most supported tasks.
 | `notify_image` | Send an image attachment |
 | `notify_live_update` | Start or update an Android 16 Live Update |
 | `notify_until_acknowledged` | Repeat a notification until acknowledged |
+| `list_active_alerts` | List unacknowledged alerts, phones and IDs |
 | `stop_notify_until_acknowledged` | Stop a repeating notification |
 | `clear_notification` | Clear a tagged notification |
 | `remove_notification_channel` | Remove an Android notification channel |
@@ -327,9 +328,9 @@ Pick one or more devices, or open **People and areas** in the notification actio
 | `device_id` | Use one Mobile App device ID or a list of IDs. |
 | `person_entity_id` | Use a person such as `person.alex` or a list. A person’s linked Companion trackers take precedence. Without those trackers, the integration uses their HA user’s Android registrations that are not assigned to a person by a tracker. |
 | `area_id` | Use the registry areas assigned to Android devices. A phone’s current location does not change its assigned area. |
-| `home_only` | Filter the whole selection to devices linked to people currently in the `home` state. Used alone, this selects everyone home. |
+| `home_only` | Filter the whole selection to devices linked to people currently in the `home` state. Used alone, this selects everyone home. If the presence filter removes everyone, the script continues without sending. |
 
-Recipients are combined and deduplicated when the action runs. An empty match raises an error and sends nothing. Check person and tracker links before sending private information, especially on shared accounts. Repeat sessions keep the original device selection.
+Recipients are combined and deduplicated when the action runs. An invalid selection raises an error. A valid selection filtered down to nobody by `home_only` returns without sending. Check person and tracker links before sending private information, especially on shared accounts. Repeat sessions keep the original device selection.
 
 ### Ask and use the first reply
 
@@ -496,6 +497,8 @@ data:
   max_attempts: 5
 ```
 
+Omit `tag` to get a new tag for each alert. A parcel notification then leaves a water leak alert running. Set an explicit tag when a new message should replace an older one. The action returns `tag` and `group_id` for this call and a `session_id` for each dispatched device. A valid selection filtered down to nobody by `home_only` returns `devices: []`. Invalid selections still raise errors.
+
 Use `stop_notify_until_acknowledged` to stop repeats and request a clear. If a newer question owns the same device and tag, Stop leaves it alone. Use `clear_notification` to dismiss that question explicitly.
 
 Up to 100 repeating alerts can be active across all devices, including first sends in progress. At the limit, replacing an existing device and tag still works. A new alert returns a dispatch error before sending to that device.
@@ -506,6 +509,16 @@ data:
   device_id: YOUR_DEVICE_ID
   tag: freezer-door
 ```
+
+To stop everyone who received the alert, supply just its `group_id`. Use just `session_id` for one phone. You can also repeat the original selection and tag. This matches the people and areas selected at the start, even if somebody has since left home. If several automatically tagged alerts match, choose an ID or tag explicitly.
+
+```yaml
+action: android_device_control.list_active_alerts
+data: {}
+response_variable: outstanding
+```
+
+`outstanding.alerts` lists one entry per phone with its device name and ID, tag, group and session IDs, attempts, status, next attempt and deadline in UTC. `outstanding.count` counts these entries, including retained buttons after expiry. This is the integration's view of unanswered alerts. It cannot see the phone's notification tray. Titles, messages and action tokens are excluded.
 
 The acknowledgement event fires as soon as the integration retires the alert, before waiting for phone cleanup. An acknowledgement clears that device’s alert. With `first_response_wins: true` it also stops and clears the others. Replacing a device’s notification with the same tag retires its previous session. Keep unrelated tags distinct.
 
