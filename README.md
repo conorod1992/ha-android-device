@@ -163,6 +163,8 @@ In **Settings → Devices & services → Android Device Control**, open **Config
 
 Enable the **Ringer mode** and **Volume level (music)** sensors in Companion to use the audio controls. Controls show the phone’s reported state and are unavailable without a valid sensor reading. Changing the selection updates only the controls. Removing a selection leaves the original Mobile App device and sensors in place.
 
+For a dashboard count, turn on **Show a count of unacknowledged alerts across all phones** in the same options. The **Unacknowledged Android alerts** sensor works even if no devices are selected for controls. It counts phone notifications with usable acknowledgement buttons, including retained alerts, and snoozed reminders. One alert sent to two phones counts as two. The sensor stores no message, device, tag or session details. Use `list_active_alerts` for the details in a script.
+
 ## Available actions
 
 The integration includes friendly actions for most supported tasks.
@@ -922,6 +924,10 @@ data:
 Prefer a dedicated Android Device Control action whenever one exists. Dedicated actions provide Home Assistant selectors, validation, and clearer errors.
 
 ## Troubleshooting
+
+### Download diagnostics
+
+Open **Settings → Devices & services → Android Device Control**. In the integration entry’s three-dot menu select **Download diagnostics**. The report includes the integration version, counts of registrations and push readiness, dashboard configuration counts, notification storage health and session totals. It makes no requests to your phones. The integration leaves out names, device IDs, webhooks, notification text, tags, replies, credentials and location. Review the full Home Assistant download before sharing it with a bug report.
 
 ### I cannot see Android Device Control when adding an integration
 

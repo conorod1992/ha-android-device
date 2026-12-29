@@ -9,7 +9,7 @@ from homeassistant import config_entries
 from homeassistant.core import callback
 from homeassistant.helpers import selector
 
-from .const import CONF_DASHBOARD_DEVICES, DOMAIN
+from .const import CONF_ALERT_COUNT, CONF_DASHBOARD_DEVICES, DOMAIN
 from .device import discover_android_devices
 
 _READINESS_REASONS = {
@@ -85,7 +85,9 @@ class DashboardOptionsFlow(config_entries.OptionsFlow):
         """Choose Android phones and tablets, allowing an empty selection."""
         errors = {}
         selected = self.config_entry.options.get(CONF_DASHBOARD_DEVICES, [])
+        count = self.config_entry.options.get(CONF_ALERT_COUNT, False)
         if user_input is not None:
+            count = user_input.get(CONF_ALERT_COUNT, False)
             selected = list(dict.fromkeys(user_input.get(CONF_DASHBOARD_DEVICES, [])))
             eligible = {
                 item["device_id"]
@@ -94,7 +96,8 @@ class DashboardOptionsFlow(config_entries.OptionsFlow):
             }
             if all(device in eligible for device in selected):
                 return self.async_create_entry(
-                    title="", data={CONF_DASHBOARD_DEVICES: selected}
+                    title="",
+                    data={CONF_DASHBOARD_DEVICES: selected, CONF_ALERT_COUNT: count},
                 )
             errors[CONF_DASHBOARD_DEVICES] = "unsupported_device"
         return self.async_show_form(
@@ -107,7 +110,10 @@ class DashboardOptionsFlow(config_entries.OptionsFlow):
                         selector.DeviceSelectorConfig(
                             filter={"integration": "mobile_app"}, multiple=True
                         )
-                    )
+                    ),
+                    vol.Optional(
+                        CONF_ALERT_COUNT, default=count
+                    ): selector.BooleanSelector(),
                 }
             ),
             errors=errors,

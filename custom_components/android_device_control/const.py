@@ -4,6 +4,8 @@ DOMAIN = "android_device_control"
 
 ATTR_DEVICE_ID = "device_id"
 CONF_DASHBOARD_DEVICES = "dashboard_devices"
+CONF_ALERT_COUNT = "alert_count"
+SIGNAL_ALERT_COUNT = f"{DOMAIN}_alert_count"
 
 SERVICE_SET_RINGER_MODE = "set_ringer_mode"
 SERVICE_SET_VOLUME = "set_volume"

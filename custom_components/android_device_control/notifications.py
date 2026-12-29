@@ -16,6 +16,7 @@ from uuid import uuid4
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 
@@ -33,6 +34,7 @@ from .const import (
     EVENT_NOTIFICATION_SNOOZED,
     NOTIFICATION_ACTION_PREFIX,
     SESSION_TTL,
+    SIGNAL_ALERT_COUNT,
     SNOOZE_ACTION_PREFIX,
 )
 from .device import AndroidTarget
@@ -116,6 +118,8 @@ class NotificationManager:
             )
         )
         self._loaded = self._store is None
+        self._last_count: int | None = None
+        self._save_failed = False
         self._load_lock = asyncio.Lock()
         self.prompts: OrderedDict[str, PromptSession] = OrderedDict()
         self.confirmations: OrderedDict[str, ConfirmationSession] = OrderedDict()
@@ -419,11 +423,45 @@ class NotificationManager:
             records.append(record)
         return records[-MAX_PERSISTED_ACKNOWLEDGEMENTS:]
 
+    @property
+    def alert_count(self) -> int | None:
+        """Count outstanding phone alerts, including unexpired late buttons."""
+        if not self._loaded:
+            return None
+        cutoff = time.time() - SESSION_TTL
+        return sum(
+            1
+            for session in self.acknowledgements.values()
+            if not (session.options.group and session.options.group.winner)
+        ) + sum(
+            1
+            for late in self.stale_acknowledgements.values()
+            if late.created_at >= cutoff and not (late.group and late.group.winner)
+        )
+
+    def diagnostics(self) -> dict[str, Any]:
+        """Report counts and storage health without exposing session metadata."""
+        return {
+            "store_loaded": self._loaded,
+            "last_save_failed": self._save_failed,
+            "prompts": len(self.prompts),
+            "pending_receipts": len(self.confirmations),
+            "active_alerts": len(self.acknowledgements),
+            "retained_buttons": len(self.stale_acknowledgements),
+            "snoozed": sum(item.snoozed for item in self.acknowledgements.values()),
+            "pending_alert_sends": len(self._pending_acknowledgements),
+        }
+
     async def _async_save(self) -> None:
         """Persist the bounded metadata needed to recognize existing actions."""
         self._prune_expired()
         if self._closing or self._store is None or not self._loaded:
             return
+        count = self.alert_count
+        if self._last_count != count:
+            self._last_count = count
+            if isinstance(self.hass, HomeAssistant):
+                async_dispatcher_send(self.hass, SIGNAL_ALERT_COUNT, count)
         pending = [
             prompt_to_dict(item)
             for item in self.prompts.values()
@@ -447,10 +485,13 @@ class NotificationManager:
                     "acknowledgements": self._saved_alerts(),
                 }
             )
-        except Exception:  # noqa: BLE001 - dispatch already succeeded
+        except Exception:  # noqa: BLE001 - preserve live controls if persistence fails
+            self._save_failed = True
             _LOGGER.warning(
                 "Could not save notification session metadata", exc_info=True
             )
+        else:
+            self._save_failed = False
 
     async def async_prompt(  # noqa: PLR0913 - explicit public prompt options
         self,

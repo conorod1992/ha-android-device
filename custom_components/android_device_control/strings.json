@@ -216,7 +216,8 @@
         "title": "Dashboard controls",
         "description": "Add a Find Phone button, a ringer mode selector and a media volume slider for each selected phone or tablet. Enable the Ringer mode and Volume level (music) sensors in Companion for audio controls. Clear the selection to remove the controls.",
         "data": {
-          "dashboard_devices": "Android devices"
+          "dashboard_devices": "Android devices",
+          "alert_count": "Show a count of unacknowledged alerts across all phones"
         }
       }
     },
@@ -225,6 +226,11 @@
     }
   },
   "entity": {
+    "sensor": {
+      "alert_count": {
+        "name": "Unacknowledged Android alerts"
+      }
+    },
     "button": {
       "find_phone": {
         "name": "Find phone"

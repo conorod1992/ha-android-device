@@ -8,6 +8,10 @@ A missing alert tag now creates a unique alert. If you rely on the same automati
 
 When the only reason for an empty selection is `home_only`, notification actions now skip sending and allow the script to continue. `ask_and_wait` returns `status: no_recipients` immediately.
 
+Waiting questions request a delivery receipt by default. To avoid these additional Companion receipt events, set `confirm_delivery: false`. Existing answers are unchanged. Timeouts now include per-device receipt status.
+
+The optional dashboard controls attach to each existing Mobile App device and inherit its area. If you have area-based automations, review the new entity associations. Existing selected devices and entity IDs are retained. The cross-device alert count is off until you enable it. Refresh the dashboard after an update to load the versioned Find phone card.
+
 ## From 2.x to 3.0
 
 Upgrade in place. Keep your existing Mobile App registrations and Android Device Control entry. You do not need to recreate the integration or map notify services. Dashboard entities are off by default. The [Find phone card](FIND_PHONE_CARD.md) appears in the card picker independently. Refresh your dashboard after upgrading. Existing dashboard layouts stay unchanged.

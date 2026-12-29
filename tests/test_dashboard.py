@@ -1,6 +1,7 @@
 """Exercise opt-in entities through Home Assistant's actual platform setup."""
 
 import asyncio
+import json
 from types import MappingProxyType, SimpleNamespace
 
 import pytest
@@ -13,11 +14,15 @@ from homeassistant.helpers import frame, issue_registry, restore_state, translat
 from custom_components.android_device_control import config_flow, dashboard, device
 from custom_components.android_device_control.audio import audio_entity_id
 from custom_components.android_device_control.const import (
+    CONF_ALERT_COUNT,
     CONF_DASHBOARD_DEVICES,
     DATA_NOTIFICATION_MANAGER,
     DOMAIN,
 )
 from custom_components.android_device_control.device import resolve_android_target
+from custom_components.android_device_control.diagnostics import (
+    async_get_config_entry_diagnostics,
+)
 
 from .test_homeassistant_lifecycle import entry
 
@@ -38,11 +43,17 @@ async def test_dashboard_options_default_empty_and_reject_wear_devices(monkeypat
         ],
     )
     form = await flow.async_step_init()
-    assert form["data_schema"]({}) == {CONF_DASHBOARD_DEVICES: []}
+    assert form["data_schema"]({}) == {
+        CONF_DASHBOARD_DEVICES: [],
+        CONF_ALERT_COUNT: False,
+    }
     invalid = await flow.async_step_init({CONF_DASHBOARD_DEVICES: ["watch"]})
     assert invalid["errors"][CONF_DASHBOARD_DEVICES] == "unsupported_device"
     selected = await flow.async_step_init({CONF_DASHBOARD_DEVICES: ["phone"]})
-    assert selected["data"] == {CONF_DASHBOARD_DEVICES: ["phone"]}
+    assert selected["data"] == {
+        CONF_DASHBOARD_DEVICES: ["phone"],
+        CONF_ALERT_COUNT: False,
+    }
 
 
 @pytest.fixture
@@ -288,3 +299,87 @@ async def test_silent_route_recovery_uses_local_retry_and_unsubscribes(
     hass.config_entries.async_update_entry(config, options={CONF_DASHBOARD_DEVICES: []})
     await hass.async_block_till_done()
     assert not retries
+
+
+async def test_alert_counter_is_opt_in_independent_and_has_no_content(configured):
+    hass, config, phone, _ = configured
+    hass.config_entries.async_update_entry(config, options={CONF_ALERT_COUNT: True})
+    await hass.async_block_till_done()
+    registry = er.async_get(hass)
+    (sensor,) = er.async_entries_for_config_entry(registry, config.entry_id)
+    assert sensor.domain == "sensor"
+    assert hass.states.is_state(sensor.entity_id, "0")
+    result = await hass.services.async_call(
+        DOMAIN,
+        "notify_until_acknowledged",
+        {
+            "device_id": phone.id,
+            "title": "Sensitive",
+            "message": "Private alert",
+            "resume_after_restart": True,
+        },
+        blocking=True,
+        return_response=True,
+    )
+    await hass.async_block_till_done()
+    assert hass.states.is_state(sensor.entity_id, "1")
+    assert "Private" not in str(hass.states.get(sensor.entity_id).attributes)
+    assert await hass.config_entries.async_reload(config.entry_id)
+    await hass.async_block_till_done()
+    await hass.data[DOMAIN][DATA_NOTIFICATION_MANAGER]._async_ensure_loaded()
+    await hass.async_block_till_done()
+    assert hass.states.is_state(sensor.entity_id, "1")
+    await hass.services.async_call(
+        DOMAIN,
+        "stop_notify_until_acknowledged",
+        {"group_id": result["group_id"]},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+    assert hass.states.is_state(sensor.entity_id, "0")
+    hass.config_entries.async_update_entry(config, options={CONF_ALERT_COUNT: False})
+    await hass.async_block_till_done()
+    assert not er.async_entries_for_config_entry(registry, config.entry_id)
+
+
+async def test_diagnostics_omit_private_routes_and_resumable_content(configured):
+    hass, config, phone, calls = configured
+    await enable_dashboard(hass, config, phone)
+    result = await hass.services.async_call(
+        DOMAIN,
+        "notify_until_acknowledged",
+        {
+            "device_id": phone.id,
+            "title": "Personal title",
+            "message": "Private alert",
+            "tag": "secret-tag",
+            "resume_after_restart": True,
+        },
+        blocking=True,
+        return_response=True,
+    )
+    token = calls[-1].data["data"]["actions"][0]["action"]
+    report = await async_get_config_entry_diagnostics(hass, config)
+    serialized = json.dumps(report)
+    for private in (
+        phone.id,
+        config.entry_id,
+        phone.name,
+        "webhook-phone",
+        "mobile_app_phone",
+        "Personal title",
+        "Private alert",
+        "secret-tag",
+        result["group_id"],
+        result["devices"][0]["session_id"],
+        token,
+        "example.invalid",
+        "push_token",
+        "push_url",
+    ):
+        assert private not in serialized
+    assert report["mobile_app"]["status_counts"] == {"ready": 1}
+    assert report["dashboard"]["entities"] == 3
+    assert report["notifications"]["active_alerts"] == 1
+    assert report["notifications"]["store_loaded"]
+    assert len(calls) == 1

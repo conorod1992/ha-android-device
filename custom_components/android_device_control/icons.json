@@ -92,6 +92,11 @@
     }
   },
   "entity": {
+    "sensor": {
+      "alert_count": {
+        "default": "mdi:bell-badge-outline"
+      }
+    },
     "button": {
       "find_phone": {
         "default": "mdi:cellphone-sound"

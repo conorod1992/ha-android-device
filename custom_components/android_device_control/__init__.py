@@ -13,7 +13,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.storage import Store
 
 from .card import async_setup_card
-from .const import CONF_DASHBOARD_DEVICES
+from .const import CONF_ALERT_COUNT, CONF_DASHBOARD_DEVICES
 from .notifications import STORE_KEY, STORE_VERSION
 from .services import async_register_services, async_unregister_services
 
@@ -25,6 +25,7 @@ class DashboardRuntime:
     """Serialize option edits and device recovery without unloading alert services."""
 
     selected: frozenset[str] | None = None
+    platforms: tuple[Platform, ...] = ()
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     closing: bool = False
 
@@ -34,29 +35,39 @@ class DashboardRuntime:
         """Rebuild only entity platforms when the selected device set changes."""
         async with self.lock:
             selected = frozenset(entry.options.get(CONF_DASHBOARD_DEVICES, ()))
+            count = entry.options.get(CONF_ALERT_COUNT, False)
+            platforms = (_PLATFORMS if selected else ()) + (
+                (Platform.SENSOR,) if count else ()
+            )
             if self.closing or (
-                self.selected == selected and reenabled not in selected
+                self.selected == selected
+                and self.platforms == platforms
+                and reenabled not in selected
             ):
                 return
-            if self.selected:
+            if self.platforms:
                 if not await hass.config_entries.async_unload_platforms(
-                    entry, _PLATFORMS
+                    entry, self.platforms
                 ):
                     return
-                self.selected = frozenset()
+                self.platforms = ()
             registry = er.async_get(hass)
             for entity in er.async_entries_for_config_entry(registry, entry.entry_id):
-                if entity.unique_id.partition(":")[0] not in selected:
+                if entity.domain == Platform.SENSOR:
+                    if not count:
+                        registry.async_remove(entity.entity_id)
+                elif entity.unique_id.partition(":")[0] not in selected:
                     registry.async_remove(entity.entity_id)
-            if selected:
-                await hass.config_entries.async_forward_entry_setups(entry, _PLATFORMS)
+            if platforms:
+                await hass.config_entries.async_forward_entry_setups(entry, platforms)
+            self.platforms = platforms
             self.selected = selected
 
     async def async_unload(self, hass: HomeAssistant, entry: ConfigEntry) -> bool:
         """Drain any in-flight platform refresh before the integration unloads."""
         async with self.lock:
-            if self.selected and not await hass.config_entries.async_unload_platforms(
-                entry, _PLATFORMS
+            if self.platforms and not await hass.config_entries.async_unload_platforms(
+                entry, self.platforms
             ):
                 return False
             self.closing = True
@@ -84,7 +95,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         ):
             await runtime.async_refresh(hass, entry, reenabled=device_id)
 
-    if CONF_DASHBOARD_DEVICES in entry.options:
+    if CONF_DASHBOARD_DEVICES in entry.options or CONF_ALERT_COUNT in entry.options:
         await runtime.async_refresh(hass, entry)
     entry.async_on_unload(
         hass.bus.async_listen(dr.EVENT_DEVICE_REGISTRY_UPDATED, device_updated)
