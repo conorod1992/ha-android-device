@@ -1026,3 +1026,76 @@ def test_removed_and_unsupported_actions(hass):
                 hass.services.schemas[service](
                     {"device_id": "phone", "title": "Test", "message": "Test", **action}
                 )
+
+
+@pytest.mark.parametrize("service", ["notify_progress", "notify_live_update"])
+async def test_stable_notifications_alert_only_once_by_default(hass, service):
+    args = {
+        "title": "File",
+        "message": "Copying",
+        "tag": "copy",
+        "current": 1,
+        "maximum": 2,
+    }
+    assert (await call_action(hass, service, args))["data"]["alert_once"] is True
+    args["alert_once"] = False
+    assert (await call_action(hass, service, args))["data"]["alert_once"] is False
+
+
+@pytest.mark.parametrize("service", ["notify", "notify_urgent", "ask_yes_no"])
+async def test_extra_notification_options(hass, service):
+    body = await call_action(
+        hass,
+        service,
+        {
+            "title": "Test",
+            "message": "Hello",
+            "tag": "tag",
+            "click_action": "/lovelace/0",
+            "color": "#000000",
+            "icon": "mdi:home",
+            "group": "test",
+            "persistent": True,
+            "countdown": "00:10:00",
+            "data": {"visibility": "private", "color": "red"},
+        },
+    )
+    data = body["data"]
+    assert (
+        data.items()
+        >= {
+            "clickAction": "/lovelace/0",
+            "notification_icon": "mdi:home",
+            "group": "test",
+            "persistent": True,
+            "chronometer": True,
+            "when": 600,
+            "when_relative": True,
+            "visibility": "private",
+            "color": "#000000",
+        }.items()
+    )
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"importance": "low"},
+        {"importance": "min", "channel": "General"},
+        {"data": {"importance": "low"}},
+        {"persistent": True},
+        {"when": 100, "countdown": "00:10:00"},
+        {"chronometer": True},
+        {"data": {"actions": []}},
+        {"data": {"titleLocKey": "abc"}},
+        {"data": {"confirmation": True}},
+        {"data": {"android_device_control_session_id": "xyz"}},
+        {"data": {"action_1_key": "a"}},
+        {"data": {"tag": "other"}},
+        {"data": {"webhook_id": "other"}},
+    ],
+)
+async def test_reserved_and_unsafe_presentation_fields(hass, fields):
+    with pytest.raises(HomeAssistantError):
+        await call_action(hass, "notify", {"message": "Test", **fields})
+    assert not hass.services.calls

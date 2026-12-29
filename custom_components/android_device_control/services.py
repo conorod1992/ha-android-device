@@ -85,6 +85,7 @@ from .notifications import (
     image_notification_payload,
     live_update_payload,
     notification_payload,
+    presentation_data,
     progress_notification_payload,
     validate_actions,
 )
@@ -478,6 +479,7 @@ async def _async_prompt(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any
         actions = [{"id": "reply", "title": data["reply_label"]}]
     else:
         actions = _friendly_choices(data)
+    presentation = presentation_data(data)
     manager = get_notification_manager(hass, partial(_async_send, hass))
     results = await asyncio.gather(
         *(
@@ -491,6 +493,7 @@ async def _async_prompt(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any
                 show_in_android_auto=data["show_in_android_auto"],
                 confirm_delivery=data["confirm_delivery"],
                 text_input=call.service == SERVICE_ASK_TEXT,
+                presentation=presentation,
             )
             for target in targets
         ),
@@ -751,16 +754,31 @@ def _register_find_phone_services(hass: HomeAssistant) -> None:
 def _register_notification_services(hass: HomeAssistant) -> None:
     """Register curated notification actions and their shared manager."""
     get_notification_manager(hass, partial(_async_send, hass))
-    common_fields = {
-        vol.Optional("title", default=""): cv.string,
-        vol.Required("message"): _non_empty,
-        vol.Optional("tag"): _non_empty,
-        vol.Optional("channel"): _non_empty,
-        vol.Optional("importance"): vol.In({"min", "low", "default", "high", "max"}),
+    appearance = {
+        vol.Optional("click_action"): _non_empty,
+        vol.Optional("group"): _non_empty,
+        vol.Optional("color"): _non_empty,
+        vol.Optional("icon"): _non_empty,
+        vol.Optional("persistent"): cv.boolean,
+        vol.Optional("alert_once"): cv.boolean,
+        vol.Optional("countdown"): _duration,
+        vol.Optional("when"): vol.Coerce(int),
+        vol.Optional("when_relative"): cv.boolean,
+        vol.Optional("chronometer"): cv.boolean,
+        vol.Optional("data"): dict,
         vol.Optional("sticky", default=False): cv.boolean,
         vol.Optional("timeout"): vol.All(vol.Coerce(int), vol.Range(min=1, max=86400)),
         vol.Optional("show_in_android_auto", default=False): cv.boolean,
         vol.Optional("confirm_delivery", default=False): cv.boolean,
+    }
+    presentation_fields = appearance | {
+        vol.Optional("channel"): _non_empty,
+        vol.Optional("importance"): vol.In({"min", "low", "default", "high", "max"}),
+    }
+    common_fields = presentation_fields | {
+        vol.Optional("title", default=""): cv.string,
+        vol.Required("message"): _non_empty,
+        vol.Optional("tag"): _non_empty,
     }
     _register_action(
         hass,
@@ -769,16 +787,12 @@ def _register_notification_services(hass: HomeAssistant) -> None:
         schema=_schema(common_fields),
         supports_response=SupportsResponse.OPTIONAL,
     )
-    urgent_fields = {
+    urgent_fields = appearance | {
         vol.Optional("title", default=""): cv.string,
         vol.Required("message"): _non_empty,
         vol.Optional("tag"): _non_empty,
         vol.Optional("channel", default="Urgent"): _non_empty,
         vol.Optional("importance", default="high"): vol.In({"default", "high", "max"}),
-        vol.Optional("sticky", default=False): cv.boolean,
-        vol.Optional("timeout"): vol.All(vol.Coerce(int), vol.Range(min=1, max=86400)),
-        vol.Optional("show_in_android_auto", default=False): cv.boolean,
-        vol.Optional("confirm_delivery", default=False): cv.boolean,
     }
     _register_action(
         hass,
@@ -787,13 +801,11 @@ def _register_notification_services(hass: HomeAssistant) -> None:
         schema=_schema(urgent_fields),
         supports_response=SupportsResponse.OPTIONAL,
     )
-    prompt_base = {
+    prompt_base = presentation_fields | {
         vol.Required("title"): _non_empty,
         vol.Required("message"): _non_empty,
         vol.Optional("tag"): _non_empty,
         vol.Optional("require_unlock", default=False): cv.boolean,
-        vol.Optional("show_in_android_auto", default=False): cv.boolean,
-        vol.Optional("confirm_delivery", default=False): cv.boolean,
     }
     for name, extra in (
         (SERVICE_PROMPT, {vol.Required("actions"): validate_actions}),
@@ -829,13 +841,6 @@ def _register_notification_services(hass: HomeAssistant) -> None:
             schema=_schema(prompt_base | extra),
             supports_response=SupportsResponse.OPTIONAL,
         )
-    presentation_fields = {
-        vol.Optional("channel"): _non_empty,
-        vol.Optional("importance"): vol.In({"min", "low", "default", "high", "max"}),
-        vol.Optional("sticky", default=False): cv.boolean,
-        vol.Optional("show_in_android_auto", default=False): cv.boolean,
-        vol.Optional("confirm_delivery", default=False): cv.boolean,
-    }
     progress_fields = presentation_fields | {
         vol.Optional("title", default=""): cv.string,
         vol.Required("message"): _non_empty,
@@ -857,7 +862,6 @@ def _register_notification_services(hass: HomeAssistant) -> None:
         vol.Optional("current"): vol.Coerce(int),
         vol.Optional("maximum"): vol.Coerce(int),
         vol.Optional("critical_text"): cv.string,
-        vol.Optional("icon"): cv.string,
     }
     for name, fields in (
         (SERVICE_NOTIFY_PROGRESS, progress_fields),

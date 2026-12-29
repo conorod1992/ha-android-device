@@ -537,6 +537,20 @@ notify:
           default: false
           selector:
             boolean:
+    appearance: &notification_appearance
+      collapsed: true
+      fields:
+        click_action: {example: "/lovelace/0", selector: {text: {}}}
+        group: {selector: {text: {}}}
+        color: {example: "#42A5F5", selector: {text: {}}}
+        icon: {selector: {icon: {}}}
+        persistent: {selector: {boolean: {}}}
+        alert_once: {selector: {boolean: {}}}
+        countdown: {selector: {duration: {}}}
+        when: {selector: {number: {mode: box}}}
+        when_relative: {selector: {boolean: {}}}
+        chronometer: {selector: {boolean: {}}}
+        data: {selector: {object: {}}}
 
 notify_urgent:
   fields:
@@ -577,6 +591,7 @@ notify_urgent:
               mode: box
         show_in_android_auto: *android_auto_field
         confirm_delivery: *confirm_delivery_field
+    appearance: *notification_appearance
 
 prompt: &prompt_action
   fields:
@@ -607,8 +622,13 @@ prompt: &prompt_action
     delivery_options:
       collapsed: true
       fields:
+        channel: {selector: {text: {}}}
+        importance: {selector: {select: {options: [min, low, default, high, max]}}}
+        sticky: {selector: {boolean: {}}}
+        timeout: {selector: {number: {min: 1, max: 86400, mode: box, unit_of_measurement: s}}}
         show_in_android_auto: *android_auto_field
         confirm_delivery: *confirm_delivery_field
+    appearance: *notification_appearance
 
 ask_yes_no:
   fields:
@@ -637,8 +657,13 @@ ask_yes_no:
     delivery_options:
       collapsed: true
       fields:
+        channel: {selector: {text: {}}}
+        importance: {selector: {select: {options: [min, low, default, high, max]}}}
+        sticky: {selector: {boolean: {}}}
+        timeout: {selector: {number: {min: 1, max: 86400, mode: box, unit_of_measurement: s}}}
         show_in_android_auto: *android_auto_field
         confirm_delivery: *confirm_delivery_field
+    appearance: *notification_appearance
 
 ask_choice:
   fields:
@@ -676,8 +701,13 @@ ask_choice:
     delivery_options:
       collapsed: true
       fields:
+        channel: {selector: {text: {}}}
+        importance: {selector: {select: {options: [min, low, default, high, max]}}}
+        sticky: {selector: {boolean: {}}}
+        timeout: {selector: {number: {min: 1, max: 86400, mode: box, unit_of_measurement: s}}}
         show_in_android_auto: *android_auto_field
         confirm_delivery: *confirm_delivery_field
+    appearance: *notification_appearance
 
 ask_text:
   fields:
@@ -690,8 +720,13 @@ ask_text:
     delivery_options:
       collapsed: true
       fields:
+        channel: {selector: {text: {}}}
+        importance: {selector: {select: {options: [min, low, default, high, max]}}}
+        sticky: {selector: {boolean: {}}}
+        timeout: {selector: {number: {min: 1, max: 86400, mode: box, unit_of_measurement: s}}}
         show_in_android_auto: *android_auto_field
         confirm_delivery: *confirm_delivery_field
+    appearance: *notification_appearance
 
 notify_progress:
   fields: &progress_fields
@@ -711,8 +746,23 @@ notify_progress:
         channel: {selector: {text: {}}}
         importance: {selector: {select: {options: [min, low, default, high, max]}}}
         sticky: {default: false, selector: {boolean: {}}}
+        timeout: {selector: {number: {min: 1, max: 86400, mode: box, unit_of_measurement: s}}}
         show_in_android_auto: *android_auto_field
         confirm_delivery: *confirm_delivery_field
+    appearance: &update_appearance
+      collapsed: true
+      fields:
+        click_action: {example: "/lovelace/0", selector: {text: {}}}
+        group: {selector: {text: {}}}
+        color: {example: "#42A5F5", selector: {text: {}}}
+        icon: {selector: {icon: {}}}
+        persistent: {selector: {boolean: {}}}
+        alert_once: {default: true, selector: {boolean: {}}}
+        countdown: {selector: {duration: {}}}
+        when: {selector: {number: {mode: box}}}
+        when_relative: {selector: {boolean: {}}}
+        chronometer: {selector: {boolean: {}}}
+        data: {selector: {object: {}}}
 
 notify_image:
   fields:
@@ -727,8 +777,10 @@ notify_image:
         channel: {selector: {text: {}}}
         importance: {selector: {select: {options: [min, low, default, high, max]}}}
         sticky: {default: false, selector: {boolean: {}}}
+        timeout: {selector: {number: {min: 1, max: 86400, mode: box, unit_of_measurement: s}}}
         show_in_android_auto: *android_auto_field
         confirm_delivery: *confirm_delivery_field
+    appearance: *notification_appearance
 
 notify_live_update:
   fields:
@@ -739,15 +791,16 @@ notify_live_update:
     current: {selector: {number: {min: 0, mode: box}}}
     maximum: {selector: {number: {min: 1, mode: box}}}
     critical_text: {selector: {text: {}}}
-    icon: {example: mdi:washing-machine, selector: {icon: {}}}
     delivery_options:
       collapsed: true
       fields:
         channel: {selector: {text: {}}}
         importance: {selector: {select: {options: [min, low, default, high, max]}}}
         sticky: {default: false, selector: {boolean: {}}}
+        timeout: {selector: {number: {min: 1, max: 86400, mode: box, unit_of_measurement: s}}}
         show_in_android_auto: *android_auto_field
         confirm_delivery: *confirm_delivery_field
+    appearance: *update_appearance
 
 notify_until_acknowledged:
   fields:

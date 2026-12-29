@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import time
@@ -80,21 +81,102 @@ def _receipt_id(event: Event) -> str | None:
     return local if isinstance(local, str) else None
 
 
+_RESERVED_DATA = {
+    "actions",
+    "action",
+    "reply_text",
+    "tag",
+    "title",
+    "message",
+    "confirmation",
+    RELAY_RECEIPT_KEY,
+    "webhook_id",
+    "device_id",
+    "target",
+    "intent_action",
+    "command",
+    "tts_text",
+    "progress",
+    "progress_max",
+    "progress_indeterminate",
+    "live_update",
+}
+
+
+def _custom_data(data: dict[str, Any]) -> dict[str, Any]:
+    extra = dict(data.get("data", {}))
+    for key in extra:
+        if (
+            not isinstance(key, str)
+            or key in _RESERVED_DATA
+            or key.startswith(("action_", "android_device_control_"))
+        ):
+            raise vol.Invalid(f"Reserved or invalid Companion data field: {key}")
+    try:
+        json.dumps(extra, allow_nan=False)
+    except (TypeError, ValueError) as err:
+        raise vol.Invalid("Companion data must contain JSON values") from err
+    return extra
+
+
+def presentation_data(data: dict[str, Any]) -> dict[str, Any]:
+    """Merge custom Companion data without allowing session/command overrides."""
+    extra = _custom_data(data)
+    for key in (
+        "tag",
+        "channel",
+        "importance",
+        "timeout",
+        "group",
+        "color",
+        "persistent",
+        "alert_once",
+        "when",
+        "chronometer",
+        "when_relative",
+    ):
+        if key in data:
+            extra[key] = data[key]
+    if data.get("click_action"):
+        extra["clickAction"] = data["click_action"]
+    if data.get("icon"):
+        extra["notification_icon"] = data["icon"]
+    if data.get("sticky"):
+        extra["sticky"] = "true"
+    if data.get("show_in_android_auto"):
+        extra["car_ui"] = True
+    _validate_presentation(extra, data)
+    return extra
+
+
+def _validate_presentation(extra: dict[str, Any], data: dict[str, Any]) -> None:
+    if data.get("countdown"):
+        if "when" in extra:
+            raise vol.Invalid("Use either countdown or when")
+        extra.update(
+            when=data["countdown"].total_seconds(), when_relative=True, chronometer=True
+        )
+    if (extra.get("chronometer") or extra.get("when_relative")) and not extra.get(
+        "when"
+    ):
+        raise vol.Invalid("A chronometer needs a nonzero timestamp or countdown")
+    if extra.get("persistent") and not extra.get("tag"):
+        raise vol.Invalid("A persistent notification requires a tag for clearing")
+    channel = extra.get("channel")
+    if extra.get("importance") in ("min", "low") and (
+        not isinstance(channel, str) or channel.strip().casefold() in {"", "general"}
+    ):
+        raise vol.Invalid("Choose a dedicated channel for low or minimum importance")
+
+
 def notification_payload(
     data: dict[str, Any], *, urgent: bool = False
 ) -> dict[str, Any]:
-    """Build the curated, documented Companion notification subset."""
+    """Build the curated Companion notification with optional advanced data."""
     result: dict[str, Any] = {"message": data["message"]}
     if title := data.get("title", "").strip():
         result["title"] = title
-    notification_data: dict[str, Any] = {}
-    for key in ("tag", "channel", "importance", "timeout"):
-        if value := data.get(key):
-            notification_data[key] = value
-    if data.get("sticky", False):
-        notification_data["sticky"] = "true"
-    if data.get("show_in_android_auto", False):
-        notification_data["car_ui"] = True
+    notification_data = presentation_data(data)
     if data.get("confirm_delivery", False):
         notification_data["confirmation"] = True
     if urgent:
@@ -108,6 +190,7 @@ def progress_notification_payload(data: dict[str, Any]) -> dict[str, Any]:
     """Build an official Companion progress notification."""
     result = notification_payload(data)
     notification_data = result.setdefault("data", {})
+    notification_data.setdefault("alert_once", True)
     current = data.get("current")
     if current == -1:
         notification_data["progress"] = -1
@@ -141,13 +224,10 @@ def live_update_payload(data: dict[str, Any]) -> dict[str, Any]:
     """Build the isolated Android 16 Companion Live Update payload."""
     result = notification_payload(data)
     notification_data = result.setdefault("data", {})
+    notification_data.setdefault("alert_once", True)
     notification_data["live_update"] = True
-    for source, target in (
-        ("critical_text", "critical_text"),
-        ("icon", "notification_icon"),
-    ):
-        if value := data.get(source):
-            notification_data[target] = value
+    if data.get("critical_text"):
+        notification_data["critical_text"] = data["critical_text"]
     current, maximum = data.get("current"), data.get("maximum")
     if (current is None) != (maximum is None):
         raise vol.Invalid("Current and maximum must be provided together")
@@ -472,6 +552,7 @@ class NotificationManager:
         show_in_android_auto: bool = False,
         confirm_delivery: bool = False,
         text_input: bool = False,
+        presentation: dict[str, Any] | None = None,
     ) -> PromptSession:
         """Send one isolated actionable notification."""
         await self._async_ensure_loaded()
@@ -492,7 +573,10 @@ class NotificationManager:
             if text_input:
                 action_data["behavior"] = "textInput"
             action_payloads.append(action_data)
-        notification_data: dict[str, Any] = {"actions": action_payloads}
+        notification_data: dict[str, Any] = {
+            **(presentation or {}),
+            "actions": action_payloads,
+        }
         if tag:
             notification_data["tag"] = tag
         if show_in_android_auto:

@@ -177,6 +177,7 @@ def test_progress_image_live_and_optional_flags_payloads() -> None:
     )["data"] == {
         "tag": "washer",
         "live_update": True,
+        "alert_once": True,
         "progress": 0,
         "progress_max": 2,
         "critical_text": "50%",
