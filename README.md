@@ -11,7 +11,7 @@ With Android Device Control you can
 - set alarms and timers, open maps and launch apps
 - send a question to everyone home and use the first reply in the same script
 - repeat a notification until acknowledged and escalate an unanswered alert
-- find a phone, speak a message or send an advanced intent.
+- ring a phone from a shared [Find phone card](#find-phone-card), speak a message or send an advanced intent.
 
 You normally **do not need to know your `notify.mobile_app_*` action name, Android intent syntax, webhook ID, or device ID**. Select your Android device in the Home Assistant action editor and the integration handles the mapping for you.
 
@@ -26,6 +26,7 @@ You normally **do not need to know your `notify.mobile_app_*` action name, Andro
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Getting started](#getting-started)
+- [Find phone card](#find-phone-card)
 - [Available actions](#available-actions)
 - [Permissions and Android limitations](#permissions-and-android-limitations)
 - [Notifications](#notifications)
@@ -146,6 +147,18 @@ The examples below use YAML because it is compact and easy to copy, but the norm
 
 Advanced choices, notification delivery settings, intent extras, and Find Phone repeat
 tuning are grouped in collapsed sections. Expand them when needed. YAML field names remain flat.
+
+### Find phone card
+
+After installing or updating Android Device Control through HACS, restart Home Assistant and set up the integration. Refresh your browser or reopen Companion. The integration registers the card automatically. You do not need a separate frontend download, dashboard resource or dashboard entities.
+
+1. Edit a dashboard and select **Add card → By card**. Search for **Find phone**.
+2. Select the Android phones or tablets to include. Add an optional card title and nicknames, then choose ringing or speech and whether to use the flashlight.
+3. Save the card. Select a phone and tap **Ring** or **Speak**. Select the same phone to **Stop** it.
+
+<img src="docs/images/find-phone.png" alt="Find phone card with two phones, battery levels and an active search" width="360">
+
+The card follows Home Assistant’s light or dark theme. The indicator tracks the integration’s Find Phone session, including searches started by automations. [See the setup guide](docs/FIND_PHONE_CARD.md) for the visual editor, optional phone details, YAML and troubleshooting.
 
 ### Optional dashboard controls
 
@@ -1042,7 +1055,7 @@ ruff check .
 pytest
 ```
 
-The repository also runs HACS validation and hassfest in GitHub Actions. The current-HA job adds one Node.js test of the official Android push relay. To include it locally, follow the pinned download and SHA-256 verification in [test.yml](.github/workflows/test.yml) and set `ADC_RELAY_PATH` to the verified `relay.cjs` file. The relay test runs offline after download.
+The repository also runs HACS validation and hassfest in GitHub Actions. The current-HA job adds one Node.js test of the official Android push relay. To include it locally, follow the pinned download and SHA-256 verification in [test.yml](.github/workflows/test.yml) and set `ADC_RELAY_PATH` to the verified `relay.cjs` file. The relay test runs offline after download. The same job also opens [the Find phone card test](tests/find_phone_card.html) in headless Chrome. To run it locally, open that HTML file in a browser and check that it displays `PASS`.
 
 Tests run against both the minimum and current stable Home Assistant, with a weekly
 compatibility run between code changes. The Release workflow runs those checks plus

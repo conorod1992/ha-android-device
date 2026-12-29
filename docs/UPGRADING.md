@@ -1,6 +1,6 @@
 # Moving from Android Device Control 2.x to 3.0
 
-Upgrade in place. Keep your existing Mobile App registrations and Android Device Control entry. You do not need to recreate the integration or map notify services. Dashboard entities are off by default.
+Upgrade in place. Keep your existing Mobile App registrations and Android Device Control entry. You do not need to recreate the integration or map notify services. Dashboard entities are off by default. The [Find phone card](FIND_PHONE_CARD.md) appears in the card picker independently. Refresh your dashboard after upgrading. Existing dashboard layouts stay unchanged.
 
 ## Review existing automations
 
