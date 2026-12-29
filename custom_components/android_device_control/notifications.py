@@ -7,6 +7,7 @@ import logging
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine
+from datetime import UTC, datetime
 from functools import partial
 from typing import Any
 from uuid import uuid4
@@ -28,7 +29,10 @@ from .const import (
     EVENT_NOTIFICATION_ACTION,
     EVENT_NOTIFICATION_EXPIRED,
     EVENT_NOTIFICATION_RECEIVED,
+    EVENT_NOTIFICATION_SNOOZED,
     NOTIFICATION_ACTION_PREFIX,
+    SESSION_TTL,
+    SNOOZE_ACTION_PREFIX,
 )
 from .device import AndroidTarget
 from .notification_payloads import CLEAR_DELIVERY, receipt_fields, receipt_id
@@ -63,7 +67,6 @@ MAX_CONFIRMATION_SESSIONS = 100
 MAX_PERSISTED_ACKNOWLEDGEMENTS = 100
 STORE_VERSION = 1
 STORE_KEY = f"{DOMAIN}.notification_sessions"
-SESSION_TTL = 24 * 60 * 60
 REPLY_CLEAR_DELAY = 0.75
 MAX_RESTORE_DELAY = 300
 
@@ -824,28 +827,37 @@ class NotificationManager:
             await self._startup.wait()
         options = session.options
         while not session.stop_event.is_set():
-            due = session.created_at + session.next_slot * options.repeat_interval
+            session.rescheduled.clear()
+            due = min(session.next_due, session.expires_at)
             try:
                 await asyncio.wait_for(
-                    session.stop_event.wait(), timeout=max(0, due - time.time())
+                    session.rescheduled.wait(), timeout=max(0, due - time.time())
                 )
             except TimeoutError:
                 pass
             else:
-                return
+                continue
             async with self._ack_locks.get(session.key):
                 if (
                     self._closing
                     or self.acknowledgements.get(session.key) is not session
+                    or (options.group and options.group.winner)
                 ):
                     return
-                if options.group and options.group.winner:
-                    return
-                elapsed = (time.time() - session.created_at) / options.repeat_interval
+                if session.rescheduled.is_set():
+                    continue
+                now = time.time()
+                elapsed = (
+                    now - session.created_at - session.schedule_shift
+                ) / options.repeat_interval
                 session.next_slot = max(session.next_slot, int(elapsed))
-                if session.next_slot >= options.max_attempts:
+                if (
+                    session.next_slot >= options.max_attempts
+                    or now >= session.expires_at
+                ):
                     await self._async_expire_locked(session)
                     return
+                session.snoozed = False
                 await self._async_repeat_once(session)
                 session.next_slot += 1
                 session.attempts_sent += 1
@@ -934,6 +946,24 @@ class NotificationManager:
                 }
             ],
         }
+        if duration := session.options.snooze_duration:
+            next_slot = session.next_slot + int(session.attempts_sent > 0)
+            if (
+                next_slot < session.options.max_attempts
+                and time.time() + duration < session.created_at + SESSION_TTL
+            ):
+                delay = (
+                    f"{duration / 60:g} min"
+                    if duration % 60 == 0
+                    else f"{duration:g} sec"
+                )
+                data["actions"].append(
+                    {
+                        "action": session.snooze_action(next_slot),
+                        "title": session.options.snooze_label
+                        or f"Remind me in {delay}",
+                    }
+                )
         await self._send(
             session.target,
             {
@@ -955,8 +985,65 @@ class NotificationManager:
         if action.startswith(NOTIFICATION_ACTION_PREFIX):
             await self._async_handle_prompt_action(action, event)
             return
+        if action.startswith(SNOOZE_ACTION_PREFIX):
+            await self._async_handle_snooze(action, event)
+            return
         if action.startswith(ACK_NOTIFICATION_ACTION_PREFIX):
             await self._async_handle_acknowledgement(action, event)
+
+    def _active_token(self, token: str) -> AcknowledgementSession | None:
+        return next(
+            (
+                item
+                for item in self.acknowledgements.values()
+                if item.action_token == token
+            ),
+            self._pending_acknowledgements.get(token),
+        )
+
+    async def _async_handle_snooze(self, token: str, event: Event) -> None:
+        """Consume the current Snooze button once and defer this phone only."""
+        _, _, action = token.removeprefix(SNOOZE_ACTION_PREFIX).partition("_")
+        session = self._active_token(action)
+        if session is None or event.data.get("webhook_id") not in (
+            None,
+            session.target.webhook_id,
+        ):
+            return
+        async with self._ack_locks.get(session.key):
+            options = session.options
+            now = time.time()
+            if (
+                self._closing
+                or self.acknowledgements.get(session.key) is not session
+                or (options.group and options.group.winner)
+                or not options.snooze_duration
+                or session.snoozed
+                or session.next_slot >= options.max_attempts
+                or token != session.snooze_action(session.next_slot)
+                or now >= session.expires_at
+                or now + options.snooze_duration >= session.created_at + SESSION_TTL
+            ):
+                return
+            session.snooze(now)
+            await self._async_save()
+            record = StaleAcknowledgement.from_session(session)
+            self.hass.bus.async_fire(
+                EVENT_NOTIFICATION_SNOOZED,
+                {
+                    "device_id": session.target.device_id,
+                    "session_id": session.session_id,
+                    "tag": options.tag,
+                    "attempts": session.attempts_sent,
+                    "snoozed_until": datetime.fromtimestamp(
+                        session.next_due, UTC
+                    ).isoformat(),
+                    **({"group_id": record.group_id} if record.group_id else {}),
+                },
+                context=DISPATCH_CONTEXT.get(),
+            )
+            if not self._closing:
+                await self._clear(session.target, options.tag, before=session.next_due)
 
     async def _async_handle_prompt_action(self, token: str, event: Event) -> None:
         match = next(
@@ -1101,14 +1188,7 @@ class NotificationManager:
         )
 
     async def _async_handle_acknowledgement(self, token: str, event: Event) -> None:
-        session = next(
-            (
-                item
-                for item in self.acknowledgements.values()
-                if item.action_token == token
-            ),
-            self._pending_acknowledgements.get(token),
-        )
+        session = self._active_token(token)
         late = (
             StaleAcknowledgement.from_session(session)
             if session
@@ -1236,11 +1316,17 @@ class NotificationManager:
                     changed = True
         return changed
 
-    async def _clear(self, target: AndroidTarget, tag: str) -> None:
+    async def _clear(
+        self, target: AndroidTarget, tag: str, *, before: float | None = None
+    ) -> None:
+        delivery = {**CLEAR_DELIVERY, "tag": tag}
+        if before is not None:
+            # Do not let a queued snooze clear outlive the reminder.
+            delivery["ttl"] = max(1, int((before - time.time() - 1) * 1000))
         try:
             await self._send(
                 target,
-                payload("clear_notification", {**CLEAR_DELIVERY, "tag": tag}),
+                payload("clear_notification", delivery),
             )
         except Exception:  # noqa: BLE001 - best-effort reconciliation
             _LOGGER.warning(

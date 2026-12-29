@@ -11,6 +11,7 @@ from custom_components.android_device_control import notifications
 from custom_components.android_device_control.const import (
     EVENT_NOTIFICATION_ACKNOWLEDGED,
     EVENT_NOTIFICATION_EXPIRED,
+    EVENT_NOTIFICATION_SNOOZED,
 )
 from custom_components.android_device_control.notifications import NotificationManager
 from custom_components.android_device_control.sessions import ResponseGroup
@@ -276,5 +277,89 @@ async def test_unreadable_store_preserves_urgent_display_and_old_owner(confirm):
             await manager.async_deliver_display(PHONE, body, urgent=False)
         assert store.data == {"keep": True}
         assert len(recorder.calls) == 1
+    finally:
+        await manager.async_shutdown()
+
+
+@pytest.mark.parametrize("restart", [False, True])
+async def test_snooze_defers_one_attempt_and_survives_reload(monkeypatch, restart):
+    hass, store, recorder = FakeHass(), FakeStore(), Recorder()
+    manager = NotificationManager(hass, recorder.send, store)
+    try:
+        session = await manager.async_start_acknowledgement(
+            PHONE,
+            ack_options(
+                max_attempts=2,
+                repeat_interval=60,
+                snooze_duration=600,
+                resume_after_restart=True,
+            ),
+        )
+        actions = recorder.calls[0][1]["data"]["actions"]
+        assert [action["title"] for action in actions] == [
+            "Got it",
+            "Remind me in 10 min",
+        ]
+        snooze = actions[1]["action"]
+        now = session.created_at + 5
+        monkeypatch.setattr(notifications.time, "time", lambda: now)
+        await manager._async_handle_action(
+            SimpleNamespace(data={"action": snooze, "webhook_id": "wrong"})
+        )
+        assert not session.snoozed
+        event = SimpleNamespace(data={"action": snooze, "webhook_id": PHONE.webhook_id})
+        await asyncio.gather(
+            manager._async_handle_action(event), manager._async_handle_action(event)
+        )
+        assert [name for name, _ in hass.bus.fired] == [EVENT_NOTIFICATION_SNOOZED]
+        assert session.snoozed
+        assert session.next_due == pytest.approx(now + 600, abs=0.01, rel=0)
+        assert session.attempts_sent == 1
+        assert recorder.calls[-1][1]["message"] == "clear_notification"
+        assert 0 < recorder.calls[-1][1]["data"]["ttl"] < 600_000
+        if restart:
+            await manager.async_shutdown()
+            manager = NotificationManager(hass, recorder.send, store)
+            await manager._async_ensure_loaded()
+            session = manager.acknowledgements[session.key]
+            assert session.snoozed
+            await manager._async_handle_action(event)
+        assert len(recorder.calls) == 2
+        now += 601
+        session.rescheduled.set()
+        for _ in range(10):
+            await asyncio.sleep(0)
+            if session.attempts_sent == 2:
+                break
+        assert not session.snoozed
+        assert session.attempts_sent == 2
+        assert recorder.calls[-1][1]["data"]["actions"] == actions[:1]
+        await manager._async_handle_action(event)
+        assert not session.snoozed
+        await manager._async_handle_action(answer(session))
+        assert [name for name, _ in hass.bus.fired] == [
+            EVENT_NOTIFICATION_SNOOZED,
+            EVENT_NOTIFICATION_ACKNOWLEDGED,
+        ]
+    finally:
+        await manager.async_shutdown()
+
+
+async def test_snooze_is_local_and_acknowledgement_still_wins():
+    hass, recorder = FakeHass(), Recorder()
+    manager = NotificationManager(hass, recorder.send)
+    opts = ack_options(group=ResponseGroup(), snooze_duration=300, snooze_label="Later")
+    try:
+        primary = await manager.async_start_acknowledgement(PHONE, opts)
+        sibling = await manager.async_start_acknowledgement(TABLET, opts)
+        later = recorder.calls[0][1]["data"]["actions"][1]
+        assert later["title"] == "Later"
+        await manager._async_handle_action(SimpleNamespace(data=later))
+        assert primary.snoozed
+        assert not sibling.snoozed
+        assert not opts.group.winner
+        await manager._async_handle_action(answer(sibling))
+        assert not manager.acknowledgements
+        assert opts.group.winner == sibling.session_id
     finally:
         await manager.async_shutdown()

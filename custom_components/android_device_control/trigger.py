@@ -19,6 +19,7 @@ from .const import (
     EVENT_NOTIFICATION_ACTION,
     EVENT_NOTIFICATION_EXPIRED,
     EVENT_NOTIFICATION_RECEIVED,
+    EVENT_NOTIFICATION_SNOOZED,
 )
 from .notification_payloads import ACTION_ID_PATTERN
 
@@ -35,6 +36,7 @@ _EVENT_FIELDS = frozenset(
         "action_id",
         "response_text",
         "attempts",
+        "snoozed_until",
         "reason",
         "reconciled_after_restart",
     }
@@ -103,6 +105,13 @@ class AcknowledgedTrigger(NotificationTrigger):
     description = "Android alert acknowledged"
 
 
+class SnoozedTrigger(NotificationTrigger):
+    """The next attempt was deferred on a phone."""
+
+    event_type = EVENT_NOTIFICATION_SNOOZED
+    description = "Android alert snoozed"
+
+
 class ExpiredTrigger(NotificationTrigger):
     """A managed alert stopped repeating without an acknowledgement."""
 
@@ -121,5 +130,6 @@ async def async_get_triggers(_hass: HomeAssistant) -> dict[str, type[Trigger]]:
         "notification_action": AnsweredTrigger,
         "notification_received": ReceivedTrigger,
         "notification_acknowledged": AcknowledgedTrigger,
+        "notification_snoozed": SnoozedTrigger,
         "notification_expired": ExpiredTrigger,
     }

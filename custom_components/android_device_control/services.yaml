@@ -863,6 +863,8 @@ notify_until_acknowledged:
       fields:
         clear_on_expiry: {default: false, selector: {boolean: {}}}
         resume_after_restart: {default: false, selector: {boolean: {}}}
+        snooze_duration: {selector: {duration: {enable_day: false}}}
+        snooze_label: {selector: {text: {}}}
         escalation_channel: {selector: {text: {}}}
         escalation_speech: {default: false, selector: {boolean: {}}}
         channel:

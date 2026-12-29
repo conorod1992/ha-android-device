@@ -14,6 +14,8 @@ from .const import (
     MAX_ACK_ATTEMPTS,
     MAX_ACK_REPEAT_INTERVAL,
     MIN_ACK_REPEAT_INTERVAL,
+    SESSION_TTL,
+    SNOOZE_ACTION_PREFIX,
 )
 from .device import AndroidTarget
 
@@ -116,6 +118,8 @@ class AcknowledgementOptions:
     resume_after_restart: bool = False
     escalation_channel: str | None = None
     escalation_speech: bool = False
+    snooze_duration: float | None = None
+    snooze_label: str | None = None
     origin: AlertOrigin | None = None
     group: ResponseGroup | None = None
 
@@ -133,6 +137,46 @@ class AcknowledgementSession:
     attempts_sent: int = 0
     created_at: float = 0
     next_slot: int = 1
+    schedule_shift: float = 0
+    snoozed: bool = False
+    rescheduled: asyncio.Event = field(default_factory=asyncio.Event)
+
+    @property
+    def next_due(self) -> float:
+        """Return the next repeat or final expiry time in UTC seconds."""
+        return (
+            self.created_at
+            + self.schedule_shift
+            + self.next_slot * self.options.repeat_interval
+        )
+
+    @property
+    def expires_at(self) -> float:
+        """Bound a snoozed schedule by the lifetime of the action token."""
+        return min(
+            self.created_at + SESSION_TTL,
+            self.created_at
+            + self.schedule_shift
+            + self.options.max_attempts * self.options.repeat_interval,
+        )
+
+    def snooze_action(self, slot: int) -> str:
+        """Bind a snooze action to a specific attempt on one device."""
+        return f"{SNOOZE_ACTION_PREFIX}{slot}_{self.action_token}"
+
+    def snooze(self, now: float) -> None:
+        """Rebase the remaining schedule without granting extra attempts."""
+        duration = self.options.snooze_duration
+        if not duration:
+            return
+        self.schedule_shift = (
+            now
+            + duration
+            - self.created_at
+            - self.next_slot * self.options.repeat_interval
+        )
+        self.snoozed = True
+        self.rescheduled.set()
 
     @property
     def key(self) -> tuple[str, str]:
@@ -250,6 +294,10 @@ def ack_to_dict(session: AcknowledgementSession) -> dict[str, Any]:
             "escalation_channel": options.escalation_channel,
             "escalation_speech": options.escalation_speech,
             "next_slot": session.next_slot,
+            "snooze_duration": options.snooze_duration,
+            "snooze_label": options.snooze_label,
+            "schedule_shift": session.schedule_shift,
+            "snoozed": session.snoozed,
         }
     return data
 
@@ -315,9 +363,17 @@ def restore_acknowledgement(
     interval = float(data["repeat_interval"])
     limit = int(data["max_attempts"])
     slot = int(data["next_slot"])
+    duration = data.get("snooze_duration")
+    shift = float(data.get("schedule_shift", 0))
+    if duration is not None:
+        duration = float(duration)
+        if not MIN_ACK_REPEAT_INTERVAL <= duration <= MAX_ACK_REPEAT_INTERVAL:
+            raise ValueError("Invalid snooze duration")
     if not (
         MIN_ACK_REPEAT_INTERVAL <= interval <= MAX_ACK_REPEAT_INTERVAL
         and stale.attempts_sent <= slot <= limit <= MAX_ACK_ATTEMPTS
+        and 0 <= slot * interval + shift <= SESSION_TTL
+        and (duration or not (shift or data.get("snoozed")))
     ):
         raise ValueError("Invalid saved alert schedule")
     options = AcknowledgementOptions(
@@ -327,6 +383,10 @@ def restore_acknowledgement(
         channel=_string(data, "channel"),
         acknowledgement_label=_string(data, "acknowledgement_label"),
         repeat_interval=interval,
+        snooze_duration=duration,
+        snooze_label=_string(data, "snooze_label")
+        if data.get("snooze_label")
+        else None,
         max_attempts=limit,
         resume_after_restart=True,
         clear_on_expiry=data.get("clear_on_expiry") is True,
@@ -346,4 +406,6 @@ def restore_acknowledgement(
         attempts_sent=stale.attempts_sent,
         created_at=stale.created_at,
         next_slot=slot,
+        snoozed=data.get("snoozed") is True,
+        schedule_shift=shift,
     )

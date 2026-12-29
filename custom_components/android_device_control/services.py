@@ -667,6 +667,10 @@ async def _async_notify_until_acknowledged(
     targets, devices = _resolve_targets_independently(
         hass, notification_recipients(hass, data)
     )
+    if "snooze_label" in data and "snooze_duration" not in data:
+        raise vol.Invalid("Set a snooze duration to use a snooze label")
+    if data.get("snooze_duration") and data["max_attempts"] == MIN_ACK_ATTEMPTS:
+        raise vol.Invalid("Snooze requires at least two attempts")
     if data["max_attempts"] == MIN_ACK_ATTEMPTS and (
         data.get("escalation_channel") or data["escalation_speech"]
     ):
@@ -685,6 +689,10 @@ async def _async_notify_until_acknowledged(
         resume_after_restart=data["resume_after_restart"],
         escalation_channel=data.get("escalation_channel"),
         escalation_speech=data["escalation_speech"],
+        snooze_duration=data["snooze_duration"].total_seconds()
+        if data.get("snooze_duration")
+        else None,
+        snooze_label=data.get("snooze_label"),
         group=ResponseGroup(origin.group_id) if data["first_response_wins"] else None,
         repeat_interval=data["repeat_interval"].total_seconds(),
         max_attempts=data["max_attempts"],
@@ -1177,6 +1185,8 @@ def _register_notification_services(hass: HomeAssistant) -> None:
                 vol.Optional("clear_on_expiry", default=False): cv.boolean,
                 vol.Optional("first_response_wins", default=False): cv.boolean,
                 vol.Optional("escalation_channel"): _non_empty,
+                vol.Optional("snooze_duration"): _ack_repeat_interval,
+                vol.Optional("snooze_label"): _action_label,
                 vol.Optional("escalation_speech", default=False): cv.boolean,
                 vol.Optional(
                     "channel", default=DEFAULT_ACK_NOTIFICATION_CHANNEL

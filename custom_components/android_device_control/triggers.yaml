@@ -19,6 +19,9 @@ notification_received:
 notification_acknowledged:
   fields: *notification_filters
 
+notification_snoozed:
+  fields: *notification_filters
+
 notification_expired:
   fields:
     device_id: *device_filter

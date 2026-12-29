@@ -84,6 +84,9 @@
     "notification_acknowledged": {
       "trigger": "mdi:bell-check"
     },
+    "notification_snoozed": {
+      "trigger": "mdi:alarm-snooze"
+    },
     "notification_expired": {
       "trigger": "mdi:bell-alert"
     }

@@ -102,7 +102,7 @@ async def test_official_cloud_transform_round_trip(monkeypatch):
     finder = FindPhoneManager(hass, recorder.send)
     await finder.async_start(PHONE, options(sound_mode="tts", flashlight=True))
     await finder.async_shutdown()
-    await manager.async_start_acknowledgement(PHONE, ack_options(repeat_interval=300))
+    await manager.async_start_acknowledgement(PHONE, ack_options(repeat_interval=300, snooze_duration=600))
     await manager.async_stop_acknowledgement(PHONE, "door")
     await manager.async_deliver_display(
         PHONE,
@@ -124,6 +124,7 @@ async def test_official_cloud_transform_round_trip(monkeypatch):
         clear,
         custom,
     ) = await _transform(recorder)
+    assert alert["data"]["action_2_title"] == "Remind me in 10 min"
     assert alert["android"] == {"ttl": 300_000, "priority": "high"}
     assert clear["android"] == {"ttl": 86_400_000, "priority": "high"}
     assert custom["android"] == {"ttl": 120_000, "priority": "high"}

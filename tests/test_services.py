@@ -1236,3 +1236,20 @@ async def test_invalid_offline_delivery(hass, extra):
     with pytest.raises((vol.Invalid, ServiceValidationError)):
         await call_action(hass, "notify_urgent", {"message": "Offline", **extra})
     assert not hass.services.calls
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"snooze_duration": 60, "max_attempts": 1},
+        {"snooze_label": "Later"},
+        {"snooze_duration": 59},
+        {"snooze_duration": 3601},
+    ],
+)
+async def test_reject_snooze_without_a_usable_reminder(hass, extra):
+    with pytest.raises((ServiceValidationError, vol.Invalid)):
+        await call_action(
+            hass, "notify_until_acknowledged", {"message": "M", "title": "T", **extra}
+        )
+    assert not hass.services.calls

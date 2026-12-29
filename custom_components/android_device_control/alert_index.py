@@ -84,14 +84,16 @@ def describe_alert(
             if active.next_slot < options.max_attempts
             else "waiting",
             max_attempts=options.max_attempts,
-            expires_at=_utc(
-                active.created_at + options.max_attempts * options.repeat_interval
-            ),
+            expires_at=_utc(active.expires_at),
         )
-        if active.next_slot < options.max_attempts:
-            result["next_attempt_at"] = _utc(
-                active.created_at + active.next_slot * options.repeat_interval
-            )
+        if (
+            active.next_slot < options.max_attempts
+            and active.next_due < active.expires_at
+        ):
+            result["next_attempt_at"] = _utc(active.next_due)
+        if active.snoozed:
+            result["status"] = "snoozed"
+            result["snoozed_until"] = _utc(active.next_due)
     elif not record.attempts_sent:
         result["status"] = "sending"
     return result
