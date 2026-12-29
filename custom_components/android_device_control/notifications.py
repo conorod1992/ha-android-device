@@ -578,7 +578,7 @@ class NotificationManager:
                     await self._async_stop_acknowledgement_locked(session, clear=True)
                 else:
                     self._schedule_alert(session)
-                await self._async_save()
+                    await self._async_save()
                 if old is not None and old.task is not None:
                     await asyncio.gather(old.task, return_exceptions=True)
             finally:
@@ -603,9 +603,9 @@ class NotificationManager:
                 return await self._async_stop_acknowledgement_locked(
                     session, clear=True
                 )
-            self._forget_late_actions((target.device_id, tag))
+            if self._forget_late_actions((target.device_id, tag)):
+                await self._async_save()
             await self._clear(target, tag)
-            await self._async_save()
             return False
 
     async def async_shutdown(self) -> None:
@@ -999,11 +999,10 @@ class NotificationManager:
         session: AcknowledgementSession,
         *,
         clear: bool,
-        save: bool = True,
     ) -> bool:
         async with self._ack_locks.get(session.key):
             return await self._async_stop_acknowledgement_locked(
-                session, clear=clear and not self._closing, save=save
+                session, clear=clear and not self._closing
             )
 
     async def _async_stop_acknowledgement_locked(
@@ -1011,24 +1010,25 @@ class NotificationManager:
         session: AcknowledgementSession,
         *,
         clear: bool,
-        save: bool = True,
     ) -> bool:
         """Clear only while this session still owns its target and tag."""
         if self.acknowledgements.get(session.key) is not session:
             return False
         session.stop_event.set()
         self._remove_acknowledgement_if_current(session)
+        # A reload can start while the phone's clear is in flight. Commit
+        # retirement first so the next manager cannot resume an answered alert.
         try:
-            if session.task is not None and session.task is not asyncio.current_task():
-                session.task.cancel()
-                await asyncio.gather(session.task, return_exceptions=True)
+            await self._async_save()
         finally:
             try:
+                task = session.task
+                if task is not None and task is not asyncio.current_task():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            finally:
                 if clear and not self._closing:
                     await self._clear(session.target, session.options.tag)
-            finally:
-                if save:
-                    await self._async_save()
         return True
 
     def _prune_expired(self) -> bool:

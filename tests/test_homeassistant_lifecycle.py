@@ -24,6 +24,7 @@ from custom_components.android_device_control.const import (
     DOMAIN,
     EVENT_MOBILE_APP_NOTIFICATION_ACTION,
     EVENT_MOBILE_APP_NOTIFICATION_RECEIVED,
+    EVENT_NOTIFICATION_ACKNOWLEDGED,
     EVENT_NOTIFICATION_ACTION,
 )
 from custom_components.android_device_control.device import AndroidTarget
@@ -261,6 +262,57 @@ async def test_prompt_survives_real_storage_and_entry_reload(server, tmp_path):
     assert events[0].data["action_id"] == "yes"
     assert events[0].data["device_id"] == PHONE.device_id
     assert events[0].context is context
+
+
+async def test_unload_during_slow_clear_cannot_revive_acknowledged_alert(
+    server, tmp_path
+):
+    hass, calls = server
+    config = entry()
+    await async_setup_entry(hass, config)
+    manager = hass.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
+    await hass.services.async_call(
+        DOMAIN,
+        "notify_until_acknowledged",
+        {
+            "device_id": "phone",
+            "title": "Door",
+            "message": "Resume until answered",
+            "resume_after_restart": True,
+        },
+        blocking=True,
+    )
+    token = calls[-1].data["data"]["actions"][0]["action"]
+    entered, release = asyncio.Event(), asyncio.Event()
+    closing = asyncio.Event()
+    manager._unsubscribers.append(closing.set)
+
+    async def slow_clear(call):
+        assert call.data["message"] == "clear_notification"
+        entered.set()
+        await release.wait()
+
+    hass.services.async_register("notify", PHONE.notify_service, slow_clear)
+    events = []
+    unsubscribe = hass.bus.async_listen(EVENT_NOTIFICATION_ACKNOWLEDGED, events.append)
+    hass.bus.async_fire(EVENT_MOBILE_APP_NOTIFICATION_ACTION, {"action": token})
+    try:
+        async with asyncio.timeout(2):
+            await entered.wait()
+            unload = asyncio.create_task(async_unload_entry(hass, config))
+            await closing.wait()
+    finally:
+        release.set()
+    assert await asyncio.wait_for(unload, 2)
+    await hass.async_block_till_done()
+    unsubscribe()
+    assert len(events) == 1
+    path = tmp_path / ".storage" / STORE_KEY
+    assert not json.loads(path.read_text(encoding="utf-8"))["data"]["acknowledgements"]
+    await async_setup_entry(hass, entry())
+    restarted = hass.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
+    await restarted._async_ensure_loaded()
+    assert not restarted.acknowledgements
 
 
 async def test_session_store_removed_only_on_entry_deletion(server, tmp_path):
