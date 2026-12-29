@@ -278,3 +278,160 @@ async def test_session_store_removed_only_on_entry_deletion(server, tmp_path):
     assert "Private alert" in path.read_text(encoding="utf-8")
     await async_remove_entry(hass, config)
     assert not path.exists()
+
+
+@pytest.mark.parametrize(
+    ("question", "expected"),
+    [
+        ({}, "yes"),
+        ({"answer_type": "text"}, "reply"),
+        ({"answer_type": "choice", "choices": [{"id": "red", "title": "Red"}]}, "red"),
+    ],
+)
+async def test_script_waiter_catches_response_inside_send(
+    server, monkeypatch, question, expected
+):
+    hass, calls = server
+    await async_setup_entry(hass, entry())
+    monkeypatch.setattr(
+        "custom_components.android_device_control.notifications.REPLY_CLEAR_DELAY", 0
+    )
+    manager = hass.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
+
+    async def immediate_reply(call):
+        calls.append(call)
+        data = call.data["data"]
+        if "actions" not in data:
+            return
+        assert data["timeout"] == 10
+        answer = {
+            "action": data["actions"][0]["action"],
+            "webhook_id": PHONE.webhook_id,
+        }
+        if expected == "reply":
+            answer["reply_text"] = "I'm here"
+        # Deliver before notify returns to exercise the pending-send path.
+        hass.bus.async_fire(EVENT_MOBILE_APP_NOTIFICATION_ACTION, answer)
+        await asyncio.sleep(0)
+        assert next(iter(manager._waiters.values())).done()
+
+    hass.services.async_register("notify", PHONE.notify_service, immediate_reply)
+    result = await hass.services.async_call(
+        DOMAIN,
+        "ask_and_wait",
+        {
+            "device_id": "phone",
+            "title": "Question",
+            "message": "Ready?",
+            "timeout": "00:00:10",
+            **question,
+        },
+        blocking=True,
+        return_response=True,
+    )
+    await hass.async_block_till_done()
+    assert result["status"] == "answered"
+    assert result["device_id"] == "phone"
+    assert result["action_id"] == expected
+    assert result["group_id"]
+    assert result["session_id"]
+    assert result.get("response_text") == ("I'm here" if expected == "reply" else None)
+    assert not manager._waiters
+    assert not manager.prompts
+    assert calls[-1].data["message"] == "clear_notification"
+    assert calls[-1].data["data"]["tag"] == calls[0].data["data"]["tag"]
+
+
+@pytest.mark.parametrize("service", ["test_phone", "ask_and_wait"])
+async def test_timed_actions_discard_timed_out_waiters(server, service):
+    hass, calls = server
+    await async_setup_entry(hass, entry())
+    manager = hass.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
+    await manager._async_ensure_loaded()
+    data = {"device_id": "phone", "timeout": 0.1}
+    if service == "ask_and_wait":
+        data.update(title="Question", message="Ready?")
+    result = await hass.services.async_call(
+        DOMAIN, service, data, blocking=True, return_response=True
+    )
+    if service == "test_phone":
+        device = result["devices"][0]
+        assert device["status"] == "timeout"
+        assert not device["received"]
+        assert device["latency_ms"] is None
+    else:
+        assert result["status"] == "timeout"
+        assert calls[-1].data["message"] == "clear_notification"
+    assert not manager.prompts
+    assert not manager.confirmations
+    assert not manager._waiters
+
+
+async def test_test_phone_measures_only_a_correlated_receipt(server):
+    hass, calls = server
+    await async_setup_entry(hass, entry())
+    manager = hass.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
+
+    async def echo(call):
+        calls.append(call)
+        data = call.data["data"]
+        assert data["confirmation"]
+        assert data["priority"] == "high"
+        assert data["timeout"] == 10
+        assert data["ttl"] == 1
+        for webhook in ("wrong", PHONE.webhook_id):
+            hass.bus.async_fire(
+                EVENT_MOBILE_APP_NOTIFICATION_RECEIVED,
+                {"titleLocKey": data["titleLocKey"], "webhook_id": webhook},
+            )
+            await asyncio.sleep(0)
+            assert next(iter(manager._waiters.values())).done() == (
+                webhook == PHONE.webhook_id
+            )
+
+    hass.services.async_register("notify", PHONE.notify_service, echo)
+    result = await hass.services.async_call(
+        DOMAIN,
+        "test_phone",
+        {"device_id": "phone", "timeout": 1},
+        blocking=True,
+        return_response=True,
+    )
+    (device,) = result["devices"]
+    assert device["status"] == "received"
+    assert device["received"]
+    assert 0 <= device["latency_ms"] < 1000
+    assert calls[0].data["data"]["titleLocKey"] == f"adc:{device['session_id']}"
+    assert not manager.confirmations
+    assert not manager._waiters
+
+
+@pytest.mark.parametrize("service", ["ask_and_wait", "test_phone"])
+async def test_pending_script_action_resolves_on_unload(server, service):
+    hass, calls = server
+    config = entry()
+    await async_setup_entry(hass, config)
+    manager = hass.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
+    data = {"device_id": "phone"}
+    if service == "ask_and_wait":
+        data.update(title="Question", message="Ready?")
+    sent = asyncio.Event()
+
+    async def notify(call):
+        calls.append(call)
+        hass.loop.call_soon(sent.set)
+
+    hass.services.async_register("notify", PHONE.notify_service, notify)
+    dispatch = asyncio.create_task(
+        hass.services.async_call(
+            DOMAIN, service, data, blocking=True, return_response=True
+        )
+    )
+    async with asyncio.timeout(2):
+        await sent.wait()
+        await async_unload_entry(hass, config)
+        result = await dispatch
+    if service == "test_phone":
+        result = result["devices"][0]
+    assert result["status"] == "cancelled"
+    assert not manager._waiters

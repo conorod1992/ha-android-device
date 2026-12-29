@@ -23,6 +23,7 @@ class ResponseGroup:
 
     group_id: str = field(default_factory=lambda: uuid4().hex)
     winner: str | None = None
+    transient: bool = False
 
     def claim(self, session_id: str) -> bool:
         """Accept exactly one answer, even with multiple concurrent targets."""
@@ -44,7 +45,7 @@ def restore_group(
     return groups.setdefault(key, ResponseGroup(key))
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class PromptSession:
     """Lookup information for one actionable notification."""
 
@@ -53,6 +54,26 @@ class PromptSession:
     tag: str | None
     actions_by_token: dict[str, str]
     created_at: float
+    group: ResponseGroup | None = None
+    text_input: bool = False
+    multiple: bool = False
+    sticky: bool = False
+    pending: bool = False
+    closed: bool = False
+
+    @property
+    def display_tag(self) -> str | None:
+        """Use a private replacement tag for prompts that need explicit cleanup."""
+        if self.tag or not (self.text_input or self.group or self.sticky):
+            return self.tag
+        return f"adc_prompt_{self.session_id}"
+
+    @property
+    def persist(self) -> bool:
+        """A waiting script cannot survive a restart."""
+        return not (
+            self.pending or self.closed or (self.group and self.group.transient)
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,6 +190,10 @@ def prompt_to_dict(session: PromptSession) -> dict[str, Any]:
         "target": target_to_dict(session.target),
         "tag": session.tag,
         "actions_by_token": session.actions_by_token,
+        "group_id": session.group.group_id if session.group else None,
+        "text_input": session.text_input,
+        "multiple": session.multiple,
+        "sticky": session.sticky,
         "created_at": session.created_at,
     }
 

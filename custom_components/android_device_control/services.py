@@ -8,6 +8,7 @@ import re
 from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from functools import partial
+from math import ceil
 from typing import Any
 
 import voluptuous as vol
@@ -154,6 +155,14 @@ def _duration(value: Any) -> timedelta:
         raise vol.Invalid("Duration is out of range") from err
     if duration <= timedelta(0):
         raise vol.Invalid("Duration must be positive")
+    return duration
+
+
+def _wait_duration(value: Any) -> timedelta:
+    """Bound a blocking response action to one hour."""
+    duration = _duration(value)
+    if duration > timedelta(hours=1):
+        raise vol.Invalid("Waiting for a response is limited to one hour")
     return duration
 
 
@@ -473,21 +482,89 @@ async def _async_notification(hass: HomeAssistant, call: ServiceCall) -> dict[st
     )
 
 
-async def _async_prompt(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any]:
-    """Send independent prompts and return their opaque session IDs."""
-    data = dict(call.data)
-    targets, devices = _resolve_targets_independently(hass, data.pop(ATTR_DEVICE_ID))
-    if call.service == SERVICE_ASK_YES_NO:
+async def _async_test_phone(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any]:
+    """Run receipt diagnostics independently on each device."""
+    targets, devices = _resolve_targets_independently(hass, call.data[ATTR_DEVICE_ID])
+    manager = get_notification_manager(hass, partial(_async_send, hass))
+    results = await asyncio.gather(
+        *(
+            manager.async_test_phone(t, call.data["timeout"].total_seconds())
+            for t in targets
+        ),
+        return_exceptions=True,
+    )
+    for target, result in zip(targets, results, strict=True):
+        if isinstance(result, BaseException):
+            devices.append(
+                {
+                    "device_id": target.device_id,
+                    "device_name": target.device_name,
+                    "error": str(result),
+                }
+            )
+        else:
+            devices.append(result)
+    for item in devices:
+        if "error" in item:
+            item.update(status="error", received=False, latency_ms=None)
+    return {"devices": devices}
+
+
+async def _async_ask_and_wait(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any]:
+    """Listen before sending and return the first answer to this script only."""
+    group = ResponseGroup(transient=True)
+    manager = get_notification_manager(hass, partial(_async_send, hass))
+    timeout = call.data["timeout"].total_seconds()
+    with manager.waiter(group.group_id) as future:
+        try:
+            async with asyncio.timeout(timeout):
+                await _async_prompt(hass, call, group=group)
+                return await asyncio.shield(future)
+        except TimeoutError:
+            if future.done():
+                return future.result()
+            return {"status": "timeout", "group_id": group.group_id}
+        finally:
+            if not group.winner:
+                await manager.async_end_question(group)
+
+
+def _prompt_actions(service: str, data: dict[str, Any]) -> list[dict[str, str]]:
+    if service == SERVICE_ASK_YES_NO:
         actions = [
             {"id": "yes", "title": data["yes_label"]},
             {"id": "no", "title": data["no_label"]},
         ]
-    elif call.service == SERVICE_PROMPT:
+    elif service == SERVICE_PROMPT:
         actions = data["actions"]
-    elif call.service == SERVICE_ASK_TEXT:
+    elif service == SERVICE_ASK_TEXT:
         actions = [{"id": "reply", "title": data["reply_label"]}]
     else:
         actions = _friendly_choices(data)
+    return actions
+
+
+async def _async_prompt(
+    hass: HomeAssistant, call: ServiceCall, *, group: ResponseGroup | None = None
+) -> dict[str, Any]:
+    """Dispatch independently, optionally sharing a single response group."""
+    data = dict(call.data)
+    targets, devices = _resolve_targets_independently(hass, data.pop(ATTR_DEVICE_ID))
+    service = call.service
+    if service == SERVICE_ASK_AND_WAIT:
+        service = {
+            "yes_no": SERVICE_ASK_YES_NO,
+            "text": SERVICE_ASK_TEXT,
+            "choice": SERVICE_ASK_CHOICE,
+        }[data["answer_type"]]
+        data["timeout"] = max(1, ceil(data["timeout"].total_seconds()))
+        if ("choices" in data) != (service == SERVICE_ASK_CHOICE):
+            raise vol.Invalid("Provide choices only for a choice question")
+    elif data.get("first_response_wins"):
+        group = ResponseGroup()
+    if data.get("allow_multiple_replies") and group:
+        raise vol.Invalid("Use either multiple replies or first response wins")
+    actions = _prompt_actions(service, data)
     presentation = presentation_data(data)
     manager = get_notification_manager(hass, partial(_async_send, hass))
     results = await asyncio.gather(
@@ -501,7 +578,9 @@ async def _async_prompt(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any
                 require_unlock=data["require_unlock"],
                 show_in_android_auto=data["show_in_android_auto"],
                 confirm_delivery=data["confirm_delivery"],
-                text_input=call.service == SERVICE_ASK_TEXT,
+                text_input=service == SERVICE_ASK_TEXT,
+                group=group,
+                multiple=data.get("allow_multiple_replies", False),
                 presentation=presentation,
             )
             for target in targets
@@ -518,6 +597,8 @@ async def _async_prompt(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any
             item["error"] = str(result)
         else:
             item["session_id"] = result.session_id
+            if group:
+                item["group_id"] = group.group_id
         devices.append(item)
     if not any(item["dispatched"] for item in devices):
         raise HomeAssistantError(
@@ -824,7 +905,39 @@ def _register_notification_services(hass: HomeAssistant) -> None:
         schema=_schema(urgent_fields),
         supports_response=SupportsResponse.OPTIONAL,
     )
+    _register_action(
+        hass,
+        SERVICE_TEST_PHONE,
+        partial(_async_test_phone, hass),
+        schema=_schema({vol.Optional("timeout", default=20): _wait_duration}),
+        supports_response=SupportsResponse.ONLY,
+    )
+    _register_action(
+        hass,
+        SERVICE_ASK_AND_WAIT,
+        partial(_async_ask_and_wait, hass),
+        schema=_schema(
+            {
+                vol.Required("title"): _non_empty,
+                vol.Required("message"): _non_empty,
+                vol.Optional("tag"): _non_empty,
+                vol.Optional("answer_type", default="yes_no"): vol.In(
+                    {"yes_no", "text", "choice"}
+                ),
+                vol.Optional("choices"): validate_actions,
+                vol.Optional("yes_label", default="Yes"): _action_label,
+                vol.Optional("no_label", default="No"): _action_label,
+                vol.Optional("reply_label", default="Reply"): _action_label,
+                vol.Optional("timeout", default=60): _wait_duration,
+                vol.Optional("require_unlock", default=False): cv.boolean,
+                vol.Optional("confirm_delivery", default=False): cv.boolean,
+                vol.Optional("show_in_android_auto", default=False): cv.boolean,
+            }
+        ),
+        supports_response=SupportsResponse.ONLY,
+    )
     prompt_base = presentation_fields | {
+        vol.Optional("first_response_wins", default=False): cv.boolean,
         vol.Required("title"): _non_empty,
         vol.Required("message"): _non_empty,
         vol.Optional("tag"): _non_empty,
@@ -854,7 +967,10 @@ def _register_notification_services(hass: HomeAssistant) -> None:
         ),
         (
             SERVICE_ASK_TEXT,
-            {vol.Optional("reply_label", default="Reply"): _action_label},
+            {
+                vol.Optional("reply_label", default="Reply"): _action_label,
+                vol.Optional("allow_multiple_replies", default=False): cv.boolean,
+            },
         ),
     ):
         _register_action(

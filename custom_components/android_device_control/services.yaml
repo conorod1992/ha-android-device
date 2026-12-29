@@ -608,6 +608,7 @@ prompt: &prompt_action
     tag:
       selector:
         text:
+    first_response_wins: &first_response_field {default: false, selector: {boolean: {}}}
     require_unlock: &require_unlock_field
       default: false
       selector:
@@ -645,6 +646,7 @@ ask_yes_no:
     tag:
       selector:
         text:
+    first_response_wins: *first_response_field
     require_unlock: *require_unlock_field
     yes_label:
       default: "Yes"
@@ -680,6 +682,7 @@ ask_choice:
     tag:
       selector:
         text:
+    first_response_wins: *first_response_field
     require_unlock: *require_unlock_field
     choice_1_label: &choice_label
       selector: {text: {}}
@@ -716,6 +719,8 @@ ask_text:
     message: {required: true, selector: {text: {multiline: true}}}
     reply_label: {default: Reply, selector: {text: {}}}
     tag: {selector: {text: {}}}
+    first_response_wins: *first_response_field
+    allow_multiple_replies: {default: false, selector: {boolean: {}}}
     require_unlock: *require_unlock_field
     delivery_options:
       collapsed: true
@@ -818,9 +823,7 @@ notify_until_acknowledged:
       default: android_device_control_acknowledgement
       selector:
         text:
-    first_response_wins: &first_response_field
-      default: false
-      selector: {boolean: {}}
+    first_response_wins: *first_response_field
     acknowledgement_label:
       default: Acknowledge
       selector:
@@ -1211,3 +1214,42 @@ check_device:
       selector:
         device:
           integration: mobile_app
+
+test_phone:
+  fields:
+    device_id: *device_field
+    timeout:
+      default: {seconds: 20}
+      selector: {duration: {enable_day: false}}
+
+ask_and_wait:
+  fields:
+    device_id: *device_field
+    title: {required: true, selector: {text: {}}}
+    message: {required: true, selector: {text: {multiline: true}}}
+    answer_type:
+      default: yes_no
+      selector:
+        select:
+          options:
+            - {value: yes_no, label: Yes or no}
+            - {value: choice, label: Choices}
+            - {value: text, label: Text reply}
+    choices:
+      example:
+        - {id: home, title: Home}
+        - {id: work, title: Work}
+      selector: {object: {}}
+    timeout:
+      default: {minutes: 1}
+      selector: {duration: {enable_day: false}}
+    require_unlock: *require_unlock_field
+    delivery_options:
+      collapsed: true
+      fields:
+        tag: {selector: {text: {}}}
+        yes_label: {default: "Yes", selector: {text: {}}}
+        no_label: {default: "No", selector: {text: {}}}
+        reply_label: {default: Reply, selector: {text: {}}}
+        show_in_android_auto: *android_auto_field
+        confirm_delivery: *confirm_delivery_field

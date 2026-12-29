@@ -69,6 +69,8 @@
     "snooze_alarm": "mdi:alarm-snooze",
     "stop_tts": "mdi:text-to-speech-off",
     "turn_screen_on": "mdi:cellphone-screenshot",
-    "update_sensors": "mdi:sync"
+    "update_sensors": "mdi:sync",
+    "test_phone": "mdi:timer-check-outline",
+    "ask_and_wait": {"service": "mdi:message-question-outline", "sections": {"delivery_options": "mdi:tune"}}
   }
 }

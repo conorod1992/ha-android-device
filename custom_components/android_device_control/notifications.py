@@ -6,12 +6,14 @@ import asyncio
 import logging
 import time
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 from uuid import uuid4
 
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 
@@ -48,6 +50,7 @@ from .sessions import (
     confirmation_to_dict,
     prompt_to_dict,
     restore_acknowledgement,
+    restore_group,
     stale_ack_to_dict,
     target_from_dict,
 )
@@ -61,6 +64,25 @@ MAX_PERSISTED_ACKNOWLEDGEMENTS = 100
 STORE_VERSION = 1
 STORE_KEY = f"{DOMAIN}.notification_sessions"
 SESSION_TTL = 24 * 60 * 60
+REPLY_CLEAR_DELAY = 0.75
+
+
+def _action_payloads(
+    tokens: dict[str, str],
+    actions: list[dict[str, str]],
+    *,
+    require_unlock: bool,
+    text_input: bool,
+) -> list[dict[str, Any]]:
+    action_payloads = []
+    for token, item in zip(tokens, actions, strict=True):
+        action_data: dict[str, Any] = {"action": token, "title": item["title"]}
+        if require_unlock:
+            action_data["authenticationRequired"] = True
+        if text_input:
+            action_data["behavior"] = "textInput"
+        action_payloads.append(action_data)
+    return action_payloads
 
 
 class NotificationManager:
@@ -92,6 +114,7 @@ class NotificationManager:
         self._pending_acknowledgements: dict[str, AcknowledgementSession] = {}
         self.stale_acknowledgements: dict[str, StaleAcknowledgement] = {}
         self._ack_locks = SessionLocks()
+        self._waiters: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._startup = asyncio.Event()
         if not isinstance(hass, HomeAssistant):
             self._startup.set()
@@ -99,6 +122,26 @@ class NotificationManager:
         self._closing = False
         self._unsubscribers: list[Callable[[], None]] = []
         self._restore_task: asyncio.Task[None] | None = None
+
+    @contextmanager
+    def waiter(self, key: str) -> Iterator[asyncio.Future[dict[str, Any]]]:
+        """Register before dispatch, including synchronous or very fast replies."""
+        ensure_running(self._closing)
+        future: asyncio.Future[dict[str, Any]] = (
+            asyncio.get_running_loop().create_future()
+        )
+        self._waiters[key] = future
+        try:
+            yield future
+        finally:
+            self._waiters.pop(key, None)
+            if not future.done():
+                future.cancel()
+
+    def _resolve_waiter(self, key: str, result: dict[str, Any]) -> None:
+        future = self._waiters.get(key)
+        if future and not future.done():
+            future.set_result(result)
 
     def async_register(self) -> None:
         """Register shared listeners once."""
@@ -180,11 +223,17 @@ class NotificationManager:
                     target=target_from_dict(item["target"]),
                     tag=item.get("tag"),
                     actions_by_token=dict(item["actions_by_token"]),
+                    group=restore_group(item, groups),
+                    text_input=item.get("text_input") is True,
+                    multiple=item.get("multiple") is True,
+                    sticky=item.get("sticky") is True,
                     created_at=float(item["created_at"]),
                 )
                 if (
                     session.created_at >= cutoff
                     and session.session_id
+                    and isinstance(session.session_id, str)
+                    and (session.tag is None or isinstance(session.tag, str))
                     and session.actions_by_token
                     and all(
                         isinstance(token, str)
@@ -281,10 +330,15 @@ class NotificationManager:
         try:
             await self._store.async_save(
                 {
-                    "prompts": [prompt_to_dict(item) for item in self.prompts.values()],
+                    "prompts": [
+                        prompt_to_dict(item)
+                        for item in self.prompts.values()
+                        if item.persist
+                    ],
                     "confirmations": [
                         confirmation_to_dict(item)
                         for item in self.confirmations.values()
+                        if item.session_id not in self._waiters
                     ],
                     "acknowledgements": self._saved_alerts(),
                 }
@@ -307,6 +361,8 @@ class NotificationManager:
         confirm_delivery: bool = False,
         text_input: bool = False,
         presentation: dict[str, Any] | None = None,
+        group: ResponseGroup | None = None,
+        multiple: bool = False,
     ) -> PromptSession:
         """Send one isolated actionable notification."""
         await self._async_ensure_loaded()
@@ -315,24 +371,34 @@ class NotificationManager:
         actions_by_token = {
             f"{NOTIFICATION_ACTION_PREFIX}{uuid4().hex}": item["id"] for item in actions
         }
-        session = PromptSession(session_id, target, tag, actions_by_token, time.time())
+        session = PromptSession(
+            session_id,
+            target,
+            tag,
+            actions_by_token,
+            time.time(),
+            group=group,
+            text_input=text_input,
+            multiple=multiple,
+            sticky=bool(presentation and presentation.get("sticky")),
+            pending=True,
+        )
+        if group and group.winner:
+            raise HomeAssistantError("Question already answered")
         self.prompts[session_id] = session
         while len(self.prompts) > MAX_PROMPT_SESSIONS:
             self.prompts.popitem(last=False)
-        action_payloads = []
-        for token, item in zip(actions_by_token, actions, strict=True):
-            action_data: dict[str, Any] = {"action": token, "title": item["title"]}
-            if require_unlock:
-                action_data["authenticationRequired"] = True
-            if text_input:
-                action_data["behavior"] = "textInput"
-            action_payloads.append(action_data)
         notification_data: dict[str, Any] = {
             **(presentation or {}),
-            "actions": action_payloads,
+            "actions": _action_payloads(
+                actions_by_token,
+                actions,
+                require_unlock=require_unlock,
+                text_input=text_input,
+            ),
         }
-        if tag:
-            notification_data["tag"] = tag
+        if session.display_tag:
+            notification_data["tag"] = session.display_tag
         if show_in_android_auto:
             notification_data["car_ui"] = True
         if confirm_delivery:
@@ -341,10 +407,14 @@ class NotificationManager:
             await self._async_save()
         try:
             ensure_running(self._closing)
-            await self._send(
+            await self.async_send_notification(
                 target,
                 {"title": title, "message": message, "data": notification_data},
+                prompt=session,
             )
+            session.pending = False
+            if session.closed:
+                await self._async_close_prompt(session)
             ensure_running(self._closing)
         except (Exception, asyncio.CancelledError):
             self.prompts.pop(session_id, None)
@@ -355,9 +425,14 @@ class NotificationManager:
         return session
 
     async def async_send_notification(
-        self, target: AndroidTarget, body: dict[str, Any]
+        self,
+        target: AndroidTarget,
+        body: dict[str, Any],
+        *,
+        prompt: PromptSession | None = None,
     ) -> None:
         """Serialize tag replacements with acknowledgement and expiry cleanup."""
+        ensure_running(self._closing)
         tag = body.get("data", {}).get("tag")
         if not tag:
             await self._send(target, body)
@@ -366,24 +441,37 @@ class NotificationManager:
         key = (target.device_id, tag)
         async with self._ack_locks.get(key):
             ensure_running(self._closing)
+            if prompt and prompt.closed:
+                raise HomeAssistantError("Question already closed")
             await self._send(target, body)
             ensure_running(self._closing)
-            if self._forget_late_actions(key):
+            changed = self._forget_late_actions(key)
+            if self._retire_prompts(key) or changed:
                 await self._async_save()
             # A deliberately reused tag must not be overwritten on the next repeat.
             if alert := self.acknowledgements.get(key):
                 await self._async_stop_acknowledgement_locked(alert, clear=False)
+
+    def _retire_prompts(self, key: tuple[str, str]) -> bool:
+        changed = False
+        for item in tuple(self.prompts.values()):
+            if not item.pending and (item.target.device_id, item.display_tag) == key:
+                self.prompts.pop(item.session_id, None)
+                changed = True
+        return changed
 
     async def async_send_confirmed(
         self,
         target: AndroidTarget,
         notify_payload: dict[str, Any],
         tag: str | None,
+        *,
+        session_id: str | None = None,
     ) -> ConfirmationSession:
         """Send with unique, persisted correlation for one canonical target."""
         await self._async_ensure_loaded()
         ensure_running(self._closing)
-        session_id = uuid4().hex
+        session_id = session_id or uuid4().hex
         session = self._add_confirmation(session_id, target, tag)
         correlated_payload = dict(notify_payload)
         notification_data = dict(correlated_payload.get("data", {}))
@@ -446,6 +534,7 @@ class NotificationManager:
                 # or storage. Caller cancellation must not leave the old,
                 # stopped session owning the replacement's notification.
                 self._forget_late_actions(key)
+                self._retire_prompts(key)
                 self.acknowledgements[key] = session
                 if options.group and options.group.winner:
                     await self._async_stop_acknowledgement_locked(session, clear=True)
@@ -484,6 +573,8 @@ class NotificationManager:
     async def async_shutdown(self) -> None:
         """Cancel tasks and listeners without network cleanup."""
         self._closing = True
+        for key in self._waiters:
+            self._resolve_waiter(key, {"status": "cancelled"})
         while self._unsubscribers:
             self._unsubscribers.pop()()
         if (
@@ -663,9 +754,15 @@ class NotificationManager:
         if match is None:
             return
         session_id, session, action_id = match
-        self.prompts.pop(session_id, None)
-        await self._async_save()
-        event_data = {
+        if session.closed or event.data.get("webhook_id") not in (
+            None,
+            session.target.webhook_id,
+        ):
+            return
+        group = session.group
+        if group and not group.claim(session_id):
+            return
+        event_data: dict[str, Any] = {
             "device_id": session.target.device_id,
             "session_id": session.session_id,
             "action_id": action_id,
@@ -673,11 +770,88 @@ class NotificationManager:
         }
         if isinstance(event.data.get("reply_text"), str):
             event_data["response_text"] = event.data["reply_text"]
+        if group:
+            event_data["group_id"] = group.group_id
+            self._resolve_waiter(group.group_id, {"status": "answered", **event_data})
         self.hass.bus.async_fire(
             EVENT_NOTIFICATION_ACTION,
             event_data,
             context=DISPATCH_CONTEXT.get(),
         )
+        if group:
+            await self.async_end_question(group)
+        elif not session.multiple:
+            session.closed = True
+            await self._async_save()
+            if not session.pending:
+                await self._async_close_prompt(session)
+
+    async def async_end_question(self, group: ResponseGroup) -> None:
+        """Retire all group tokens before awaiting cleanup on any device."""
+        if group.winner is None:
+            group.winner = "cancelled"
+        members = [
+            item
+            for item in self.prompts.values()
+            if item.group is group and not item.closed
+        ]
+        for item in members:
+            item.closed = True
+        await self._async_save()
+        await asyncio.gather(
+            *(self._async_close_prompt(item) for item in members if not item.pending)
+        )
+
+    async def _async_close_prompt(self, session: PromptSession) -> None:
+        """Allow Companion's inline reply repost, then clear only the same tag owner."""
+        tag = session.display_tag
+        if not tag or not (session.group or session.text_input or session.sticky):
+            self.prompts.pop(session.session_id, None)
+            return
+        if session.text_input:
+            await asyncio.sleep(REPLY_CLEAR_DELAY)
+        async with self._ack_locks.get((session.target.device_id, tag)):
+            if (
+                not self._closing
+                and self.prompts.pop(session.session_id, None) is session
+            ):
+                await self._clear(session.target, tag)
+
+    async def async_test_phone(
+        self, target: AndroidTarget, wait_seconds: float
+    ) -> dict[str, Any]:
+        """Measure Companion round trip with a fresh, self-expiring notification."""
+        session_id = uuid4().hex
+        tag = f"adc_test_{session_id}"
+        body = {
+            "title": "Android Device Control",
+            "message": "Testing notification delivery",
+            "data": {**IMMEDIATE_DELIVERY, "tag": tag, "timeout": 10},
+        }
+        with self.waiter(session_id) as future:
+            start = time.monotonic()
+            try:
+                async with asyncio.timeout(wait_seconds):
+                    await self.async_send_confirmed(
+                        target, body, tag, session_id=session_id
+                    )
+                    result = await asyncio.shield(future)
+            except TimeoutError:
+                result = future.result() if future.done() else {"status": "timeout"}
+            finally:
+                if self.confirmations.pop(session_id, None):
+                    await self._async_save()
+        received_at = result.get("received_at")
+        return {
+            "device_id": target.device_id,
+            "device_name": target.device_name,
+            "session_id": session_id,
+            "status": result["status"],
+            "received": received_at is not None,
+            "latency_ms": round((received_at - start) * 1000)
+            if received_at is not None
+            else None,
+        }
 
     async def _async_handle_received(self, event: Event) -> None:
         """Translate only confirmations requested by this integration."""
@@ -688,9 +862,13 @@ class NotificationManager:
         if event.data.get("webhook_id") not in (None, session.target.webhook_id):
             return
         del self.confirmations[session_id]
-        await self._async_save()
         if session.created_at < time.time() - SESSION_TTL:
+            await self._async_save()
             return
+        self._resolve_waiter(
+            session_id, {"status": "received", "received_at": time.monotonic()}
+        )
+        await self._async_save()
         self.hass.bus.async_fire(
             EVENT_NOTIFICATION_RECEIVED,
             {
