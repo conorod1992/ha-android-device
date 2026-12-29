@@ -319,9 +319,21 @@ def visible(title):
     return bool(notification_record(title))
 
 
-def click_action(phone, label):
+def click_action(phone, title, label):
     phone.open_notification()
     button = phone(text=label)
+    # Android 16's notification cooldown message can take the expanded slot.
+    # A grouped notification can need two taps, first its group, then its row.
+    # Only expand a row containing this test's title, never the system prompt.
+    expand = phone.xpath(
+        '//*[@resource-id="android:id/expand_button" and @content-desc="Expand"'
+        " and ancestor::*"
+        '[@resource-id="com.android.systemui:id/expandableNotificationRow"]'
+        f'[1][.//*[@text="{title}"]]]'
+    )
+    for _ in range(2):
+        if button.wait(timeout=2) or not expand.click_exists(timeout=3):
+            break
     assert button.wait(timeout=15)
     phone.screenshot(str(ARTIFACTS / (re.sub(r"\W+", "-", label) + "-action.png")))
     button.click()
@@ -384,7 +396,7 @@ def test_action_returns_real_session_event(environment):
     )
     session = result["response"]["devices"][0]["session_id"]
     eventually(lambda: visible("E2E question"))
-    click_action(phone, "E2E Yes")
+    click_action(phone, "E2E question", "E2E Yes")
     event = server.event("android_device_control_notification_action", session)
     assert event["action_id"] == "yes"
     assert event["device_id"] == server.device
@@ -412,7 +424,7 @@ def test_acknowledgement_replacement_and_stop(environment):
     )
     session = result["response"]["devices"][0]["session_id"]
     eventually(lambda: visible("E2E replacement") and not visible("E2E old"))
-    click_action(phone, "E2E Done")
+    click_action(phone, "E2E replacement", "E2E Done")
     event = server.event("android_device_control_notification_acknowledged", session)
     assert event["device_id"] == server.device
     eventually(lambda: not visible("E2E replacement"))
@@ -430,7 +442,7 @@ def test_find_phone_stop_button(environment):
         repeat_interval={"seconds": 3},
     )
     eventually(lambda: visible("Find Phone"))
-    click_action(phone, "Stop ringing")
+    click_action(phone, "Find Phone", "Stop ringing")
     eventually(lambda: not visible("Find Phone"))
     time.sleep(7)
     assert not visible("Find Phone")
@@ -446,7 +458,7 @@ def test_text_reply_returns_actual_input(environment):
     )
     session = result["response"]["devices"][0]["session_id"]
     eventually(lambda: visible("E2E text"))
-    click_action(phone, "E2E Reply")
+    click_action(phone, "E2E text", "E2E Reply")
     phone(className="android.widget.EditText").set_text("Reply from Android")
     phone(resourceId="com.android.systemui:id/remote_input_send").click(timeout=10)
     event = server.event("android_device_control_notification_action", session)
