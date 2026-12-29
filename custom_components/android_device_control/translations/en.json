@@ -26,10 +26,11 @@
     "mobile_app_unavailable": {"message": "Mobile App data for {device_name} is temporarily unavailable. Wait for Mobile App setup or reload to finish, then try again."},
     "not_android_device": {"message": "{device_name} is not an Android Home Assistant Companion device."},
     "push_not_supported": {"message": "{device_name} is not configured to receive Mobile App push notifications."},
-    "notify_target_missing": {"message": "No Mobile App notification target could be found for {device_name}. Restart Home Assistant after enabling notifications in the Companion App."},
+    "notify_target_missing": {"message": "No Mobile App notification route is available for {device_name}. Check push registration and use a unique Companion device name."},
     "integration_unloading": {"message": "Android Device Control is unloading. Wait for setup or reload to finish, then try again."},
     "targets_unavailable": {"message": "No selected device is ready: {details}"},
-    "dispatch_failed": {"message": "The command could not be dispatched to: {devices}. Other selected devices may have received it."}
+    "dispatch_failed": {"message": "The command could not be dispatched to: {devices}. Other selected devices may have received it."},
+    "unsupported_wear_os": {"message": "{device_name} appears to run Wear OS. Use a basic notification, speech, sensor update or a supported BLE command."}
   },
   "selector": {
     "ringer_mode": {"options": {"normal": "Normal", "vibrate": "Vibrate", "silent": "Silent"}},

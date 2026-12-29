@@ -875,25 +875,30 @@ class NotificationManager:
             self.acknowledgements.pop(session.key, None)
 
 
-def _target_to_dict(target: AndroidTarget) -> dict[str, str]:
+def _target_to_dict(target: AndroidTarget) -> dict[str, Any]:
     """Serialize the stable routing fields needed for restart reconciliation."""
     return {
         "device_id": target.device_id,
         "device_name": target.device_name,
         "webhook_id": target.webhook_id,
         "notify_service": target.notify_service,
+        "wear_os": target.wear_os,
     }
 
 
 def _target_from_dict(data: dict[str, Any]) -> AndroidTarget:
     """Validate a persisted Android target."""
-    values = {
-        key: data[key]
-        for key in ("device_id", "device_name", "webhook_id", "notify_service")
-    }
+    values = {key: data[key] for key in ("device_id", "device_name", "webhook_id")}
     if not all(isinstance(value, str) and value for value in values.values()):
         raise ValueError("Invalid persisted Android target")
-    return AndroidTarget(**values)
+    service = data["notify_service"]
+    if service is not None and (
+        not isinstance(service, str) or not service.startswith("mobile_app_")
+    ):
+        raise ValueError("Invalid persisted Mobile App service")
+    return AndroidTarget(
+        **values, notify_service=service, wear_os=data.get("wear_os") is True
+    )
 
 
 def _prompt_to_dict(session: PromptSession) -> dict[str, Any]:

@@ -18,7 +18,7 @@ from homeassistant.const import (
     STATE_ON,
 )
 from homeassistant.core import Event, HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_track_state_change_event
 
@@ -142,6 +142,12 @@ class FindPhoneManager:
         self, target: AndroidTarget, options: FindPhoneOptions
     ) -> FindPhoneSession:
         """Replace any existing device session and send its first attempt now."""
+        if target.wear_os:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="unsupported_wear_os",
+                translation_placeholders={"device_name": target.device_name},
+            )
         async with self._locks.get(target.device_id):
             ensure_running(self._closing)
             return await self._async_start_locked(target, options)

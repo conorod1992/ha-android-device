@@ -1,12 +1,13 @@
 """Tests for Android Mobile App target resolution."""
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from homeassistant.exceptions import ServiceValidationError
 
 from custom_components.android_device_control import device as device_module
+from custom_components.android_device_control import services
 
 MOBILE_APP_DOMAIN = "mobile_app"
 DATA_CONFIG_ENTRIES = "config_entries"
@@ -146,6 +147,7 @@ def test_inspects_ready_android_device(hass: SimpleNamespace) -> None:
         "os_name": "Android",
         "os_version": "14",
         "is_android": True,
+        "wear_os": False,
         "app_name": "Home Assistant",
         "app_version": "2026.7.1-full",
         "notify_service": "notify.mobile_app_pixel_9",
@@ -218,3 +220,68 @@ def test_diagnostics_report_moved_private_helper(hass, monkeypatch):
     result = device_module.inspect_mobile_app_device(hass, "phone")
     assert result["status"] == "mobile_app_unavailable"
     assert not result["ready"]
+
+
+async def test_duplicate_and_reassigned_names_use_exact_webhook(
+    hass, monkeypatch, mobile_app_helpers
+):
+    mobile = hass.data[MOBILE_APP_DOMAIN]
+    entries = mobile[DATA_CONFIG_ENTRIES]
+    entries["webhook-phone"].data.update(
+        device_name="Pixel", app_data={"push_websocket_channel": True}
+    )
+    entries["other"] = SimpleNamespace(data=dict(entries["webhook-phone"].data))
+    mobile["devices"]["other"] = SimpleNamespace(
+        id="other", name="Pixel", name_by_user=None
+    )
+    sender = AsyncMock()
+    mobile["notify"] = SimpleNamespace(
+        registered_targets={"mobile_app_pixel": "other"}, async_send_message=sender
+    )
+    hass.services.async_call = AsyncMock()
+    monkeypatch.setattr(
+        device_module, "get_notify_service", mobile_app_helpers.get_notify_service
+    )
+    report = device_module.inspect_mobile_app_device(hass, "phone")
+    assert report["ready"]
+    assert "duplicate" in report["compatibility_observations"][-1]
+    phone = device_module.resolve_android_target(hass, "phone")
+    body = {"message": "test", "data": {"tag": "sample"}}
+    await services._async_send(hass, phone, body)
+    sender.assert_awaited_once_with(target=["webhook-phone"], **body)
+    stale = device_module.AndroidTarget(
+        "phone", "Pixel", "webhook-phone", "mobile_app_pixel"
+    )
+    await services._async_send(hass, stale, body)
+    assert sender.await_count == 2
+    hass.services.async_call.assert_not_called()
+    mobile["devices"].pop("webhook-phone")
+    with pytest.raises(ServiceValidationError):
+        await services._async_send(hass, stale, body)
+    assert sender.await_count == 2
+
+
+async def test_wear_capabilities_without_guessing_from_display_name(hass):
+    meta = hass.data[MOBILE_APP_DOMAIN][DATA_CONFIG_ENTRIES]["webhook-phone"].data
+    meta.update(
+        app_id="io.homeassistant.companion.android", app_version="2026.10.1 (60001)"
+    )
+    assert device_module.inspect_mobile_app_device(hass, "phone")["metadata"]["wear_os"]
+    phone = device_module.resolve_android_target(hass, "phone")
+    hass.services.async_call = AsyncMock()
+    for body in (
+        {"message": "command_activity"},
+        {"message": "question", "data": {"actions": [{}]}},
+        {"message": "test", "data": {"confirmation": True}},
+    ):
+        with pytest.raises(ServiceValidationError) as err:
+            await services._async_send(hass, phone, body)
+        assert err.value.translation_key == "unsupported_wear_os"
+    hass.services.async_call.assert_not_called()
+    await services._async_send(
+        hass, phone, {"message": "TTS", "data": {"tts_text": "Hello"}}
+    )
+    await services._async_send(hass, phone, {"message": "Basic notification"})
+    assert hass.services.async_call.await_count == 2
+    meta.update(device_name="Watch", app_version="2026.10.1-full (60001)")
+    assert not device_module.resolve_android_target(hass, "phone").wear_os

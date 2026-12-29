@@ -46,7 +46,14 @@ from .commands import (
     tts_payload,
 )
 from .const import *
-from .device import AndroidTarget, inspect_mobile_app_device, resolve_android_targets
+from .device import (
+    AndroidTarget,
+    inspect_mobile_app_device,
+    mobile_app_sender,
+    resolve_android_targets,
+    validate_delivery_route,
+    validate_wear_payload,
+)
 from .find_phone import (
     FindPhoneOptions,
     async_remove_find_phone_manager,
@@ -267,14 +274,14 @@ async def _async_send(
     hass: HomeAssistant, target: AndroidTarget, notify_payload: dict[str, Any]
 ) -> None:
     """Dispatch one already validated command."""
-    _LOGGER.debug(
-        "Dispatching %s to Android device %s via notify.%s",
-        notify_payload["message"],
-        target.device_id,
-        target.notify_service,
-    )
+    _LOGGER.debug("Dispatching to Android device %s", target.device_id)
+    if target.wear_os:
+        validate_wear_payload(target, notify_payload)
     service_data = dict(notify_payload)
     service_data["target"] = [target.webhook_id]
+    if validate_delivery_route(hass, target):
+        await mobile_app_sender(hass)(**service_data)
+        return
     await hass.services.async_call(
         "notify",
         target.notify_service,
