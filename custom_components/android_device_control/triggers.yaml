@@ -1,0 +1,33 @@
+notification_action:
+  fields:
+    device_id: &device_filter
+      selector:
+        device:
+          integration: mobile_app
+    tag: &tag_filter
+      selector:
+        text:
+    action_id:
+      selector:
+        text:
+
+notification_received:
+  fields: &notification_filters
+    device_id: *device_filter
+    tag: *tag_filter
+
+notification_acknowledged:
+  fields: *notification_filters
+
+notification_expired:
+  fields:
+    device_id: *device_filter
+    tag: *tag_filter
+    reason:
+      selector:
+        select:
+          translation_key: expiry_reason
+          options:
+            - attempts_exhausted
+            - deadline_reached
+            - restart

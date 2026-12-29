@@ -49,7 +49,8 @@
     "settings_page": {"options": {"main": "Main settings", "wifi": "Wi-Fi", "bluetooth": "Bluetooth", "nfc": "NFC", "display": "Display", "sound": "Sound", "location": "Location", "battery": "Battery usage", "apps": "Apps", "default_apps": "Default apps", "accessibility": "Accessibility", "notification_settings": "Notifications", "notification_access": "Notification access", "dnd_access": "Do Not Disturb access", "overlay_access": "Display over other apps", "modify_system_settings": "Modify system settings", "developer_options": "Developer options", "cast": "Cast", "home": "Default home app", "night_display": "Night display", "security": "Security", "privacy": "Privacy", "vpn": "VPN", "data_usage": "Data usage"}},
     "app_settings_page": {"options": {"details": "Application details and permissions", "notifications": "App notifications", "overlay": "Display over other apps", "modify_system_settings": "Modify system settings"}},
     "find_phone_sound": {"options": {"ringtone": "Ringtone", "tts": "Text to speech"}},
-    "tts_playback_mode": {"options": {"normal": "Normal playback", "alarm": "Alarm stream", "alarm_max": "Maximum-volume alarm stream"}}
+    "tts_playback_mode": {"options": {"normal": "Normal playback", "alarm": "Alarm stream", "alarm_max": "Maximum-volume alarm stream"}},
+    "expiry_reason": {"options": {"attempts_exhausted": "Attempts exhausted", "deadline_reached": "Deadline reached", "restart": "Interrupted by a restart or reload"}}
   },
   "services": {
     "notify": {"name": "Notification: Send", "description": "Dispatch a curated Android notification. Android and OEM notification settings determine presentation.", "fields": {"device_id": {"name": "Devices", "description": "Select Android Mobile App devices or choose people and areas below."}, "title": {"name": "Title", "description": "Optional notification title."}, "message": {"name": "Message", "description": "Notification body."}, "tag": {"name": "Tag", "description": "Optional replacement and clearing key."}, "channel": {"name": "Channel", "description": "Optional Android notification channel."}, "importance": {"name": "Importance", "description": "Requested channel importance; existing channel and user settings remain authoritative."}, "sticky": {"name": "Sticky", "description": "Keep the notification when its body is selected."}, "timeout": {"name": "Timeout", "description": "Automatically dismiss after this many seconds."}, "show_in_android_auto": {"name": "Show in Android Auto", "description": "Also request display in Android Auto."}, "confirm_delivery": {"name": "Confirm delivery", "description": "Emit an event when Companion reports receipt; this does not prove display or visibility."}, "click_action": {"name": "Tap action", "description": "Dashboard path, URL or Companion URI to open when tapped."}, "group": {"name": "Group", "description": "Combine related notifications on the device."}, "color": {"name": "Color", "description": "Icon accent color, for example #42A5F5."}, "icon": {"name": "Icon", "description": "Material Design icon for the notification."}, "persistent": {"name": "Persistent", "description": "Request an ongoing notification. Supply a tag so it can be cleared."}, "alert_once": {"name": "Alert only once", "description": "Suppress repeated sound and vibration when updating a tag."}, "countdown": {"name": "Countdown", "description": "Show the remaining time from receipt. Omit When when using a countdown."}, "when": {"name": "When", "description": "Unix timestamp in seconds, or a signed offset with Relative time enabled."}, "when_relative": {"name": "Relative time", "description": "Interpret When as seconds relative to receipt."}, "chronometer": {"name": "Show timer", "description": "Count up from a past time or down to a future time. Requires When."}, "data": {"name": "Extra Companion data", "description": "Additional JSON-compatible notification fields. Explicit options take precedence. Cloud push filters unsupported keys."}, "person_entity_id": {"name": "People", "description": "Add Android devices linked by Companion trackers. If none are linked, use unassigned Android devices registered to the person’s user account."}, "area_id": {"name": "Areas", "description": "Add Android devices assigned to these areas in Home Assistant."}, "home_only": {"name": "Only people at home", "description": "Limit all recipients to people currently home. Used alone, this selects everyone home."}}, "sections": {"delivery_options": {"name": "Delivery and appearance"}, "appearance": {"name": "Appearance, timing and extra data"}, "recipients": {"name": "People and areas"}}},
@@ -125,5 +126,71 @@
     "check_device": {"name": "Check device compatibility", "description": "Inspect Home Assistant registration and push metadata without contacting the device. A ready result cannot guarantee Android will execute commands.", "fields": {"device_id": {"name": "Device", "description": "Mobile App device to inspect."}}},
     "test_phone": {"name": "Test my phone", "description": "Send a short-lived test notification. Return per-device Companion receipt status and round-trip time in milliseconds. Delivery does not confirm display.", "fields": {"device_id": {"name": "Devices", "description": "Select Android Mobile App devices or choose people and areas below."}, "timeout": {"name": "Wait time", "description": "How long to wait for each phone to confirm receipt."}, "person_entity_id": {"name": "People", "description": "Add Android devices linked by Companion trackers. If none are linked, use unassigned Android devices registered to the person’s user account."}, "area_id": {"name": "Areas", "description": "Add Android devices assigned to these areas in Home Assistant."}, "home_only": {"name": "Only people at home", "description": "Limit all recipients to people currently home. Used alone, this selects everyone home."}}, "sections": {"recipients": {"name": "People and areas"}}},
     "ask_and_wait": {"name": "Ask and wait", "description": "Return the first device response to this script, or a timeout. Waits end on reload or restart.", "fields": {"device_id": {"name": "Devices", "description": "Select Android Mobile App devices or choose people and areas below."}, "title": {"name": "Title", "description": "Notification title."}, "message": {"name": "Message", "description": "Question text."}, "tag": {"name": "Tag", "description": "Optional notification tag."}, "require_unlock": {"name": "Require device unlock", "description": "Require unlock before actions on Android 12+; not an additional security boundary."}, "yes_label": {"name": "Yes label", "description": "Visible label for the yes response."}, "no_label": {"name": "No label", "description": "Visible label for the no response."}, "show_in_android_auto": {"name": "Show in Android Auto", "description": "Also request display in Android Auto."}, "confirm_delivery": {"name": "Confirm delivery", "description": "Companion receipt does not prove display or visibility."}, "answer_type": {"name": "Answer type", "description": "Choose yes/no, up to three custom choices or a text reply."}, "choices": {"name": "Choices", "description": "For a choice question enter one to three objects with id and title."}, "reply_label": {"name": "Reply button label", "description": "Visible text-input action label."}, "timeout": {"name": "Wait time", "description": "Wait up to one hour for a response. The default is one minute."}, "person_entity_id": {"name": "People", "description": "Add Android devices linked by Companion trackers. If none are linked, use unassigned Android devices registered to the person’s user account."}, "area_id": {"name": "Areas", "description": "Add Android devices assigned to these areas in Home Assistant."}, "home_only": {"name": "Only people at home", "description": "Limit all recipients to people currently home. Used alone, this selects everyone home."}}, "sections": {"delivery_options": {"name": "Delivery and button labels"}, "recipients": {"name": "People and areas"}}}
+  },
+  "triggers": {
+    "notification_action": {
+      "name": "Phone button pressed or reply sent",
+      "description": "Runs when someone answers an Android Device Control question.",
+      "fields": {
+        "device_id": {
+          "name": "Device",
+          "description": "Match a specific Android device."
+        },
+        "tag": {
+          "name": "Tag",
+          "description": "Match an exact notification tag."
+        },
+        "action_id": {
+          "name": "Action ID",
+          "description": "Match the exact button ID, such as yes, no or reply."
+        }
+      }
+    },
+    "notification_received": {
+      "name": "Notification received",
+      "description": "Runs when Companion confirms receipt of a notification. This does not indicate that a person has seen it.",
+      "fields": {
+        "device_id": {
+          "name": "Device",
+          "description": "Match a specific Android device."
+        },
+        "tag": {
+          "name": "Tag",
+          "description": "Match an exact notification tag."
+        }
+      }
+    },
+    "notification_acknowledged": {
+      "name": "Alert acknowledged",
+      "description": "Runs when someone acknowledges a repeating alert, including a retained alert after expiry.",
+      "fields": {
+        "device_id": {
+          "name": "Device",
+          "description": "Match a specific Android device."
+        },
+        "tag": {
+          "name": "Tag",
+          "description": "Match an exact notification tag."
+        }
+      }
+    },
+    "notification_expired": {
+      "name": "Alert expired",
+      "description": "Runs when an alert stops repeating without an acknowledgement on a device.",
+      "fields": {
+        "device_id": {
+          "name": "Device",
+          "description": "Match a specific Android device."
+        },
+        "tag": {
+          "name": "Tag",
+          "description": "Match an exact notification tag."
+        },
+        "reason": {
+          "name": "Reason",
+          "description": "Match why the alert stopped repeating."
+        }
+      }
+    }
   }
 }

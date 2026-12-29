@@ -72,5 +72,19 @@
     "update_sensors": "mdi:sync",
     "test_phone": {"service": "mdi:timer-check-outline", "sections": {"recipients": "mdi:account-group"}},
     "ask_and_wait": {"service": "mdi:message-question-outline", "sections": {"delivery_options": "mdi:tune", "recipients": "mdi:account-group"}}
+  },
+  "triggers": {
+    "notification_action": {
+      "trigger": "mdi:message-reply"
+    },
+    "notification_received": {
+      "trigger": "mdi:message-check"
+    },
+    "notification_acknowledged": {
+      "trigger": "mdi:bell-check"
+    },
+    "notification_expired": {
+      "trigger": "mdi:bell-alert"
+    }
   }
 }
