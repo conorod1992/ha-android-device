@@ -14,6 +14,17 @@ from .intents import merge_extras
 
 COMMON_APPS = _COMMON_APPS
 
+# The official relay skips numeric zero. Admin uses milliseconds and FCM
+# floors to whole seconds, so 1 ms means deliver immediately or discard.
+IMMEDIATE_DELIVERY = {"priority": "high", "ttl": 1}
+BACKGROUND_COMMANDS = {
+    "command_update_sensors",
+    "command_high_accuracy_mode",
+    "command_beacon_monitor",
+    "command_ble_transmitter",
+    "command_persistent_connection",
+}
+
 TOGGLE_COMMANDS = {False: "turn_off", True: "turn_on"}
 RINGER_MODES = {"normal", "vibrate", "silent"}
 DND_MODES = {"off", "priority_only", "alarms_only", "total_silence"}
@@ -122,9 +133,22 @@ def payload(message: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
     return result
 
 
+def delivery_payload(body: dict[str, Any]) -> dict[str, Any]:
+    """Prioritize interactive commands while respecting explicit raw settings."""
+    message = body["message"]
+    data = dict(body.get("data", {}))
+    if message.startswith("command_") and message not in BACKGROUND_COMMANDS:
+        data.setdefault("priority", "high")
+    if message in {"command_screen_on", "command_stop_tts", "command_media", "TTS"}:
+        data.setdefault("ttl", IMMEDIATE_DELIVERY["ttl"])
+    if data.get("ttl") == 0:
+        data["ttl"] = IMMEDIATE_DELIVERY["ttl"]
+    return {**body, "data": data} if data else dict(body)
+
+
 def tts_payload(text: str, playback_mode: str = "normal") -> dict[str, Any]:
     """Build an official Android Companion text-to-speech notification."""
-    data = {"tts_text": text}
+    data = {**IMMEDIATE_DELIVERY, "tts_text": text}
     if media_stream := TTS_PLAYBACK_MODES[playback_mode]:
         data["media_stream"] = media_stream
     return payload("TTS", data)

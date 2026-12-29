@@ -1112,6 +1112,9 @@ find_phone:
           default: true
           selector:
             boolean:
+        turn_off_flashlight:
+          default: false
+          selector: {boolean: {}}
         stop_when_unlocked:
           default: true
           selector:

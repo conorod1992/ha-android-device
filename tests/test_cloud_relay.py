@@ -1,0 +1,128 @@
+"""Verify the real FCM payload transform without contacting a phone or Firebase."""
+
+import asyncio
+import json
+import os
+import shutil
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from custom_components.android_device_control import find_phone
+from custom_components.android_device_control.const import (
+    EVENT_NOTIFICATION_RECEIVED,
+    NOTIFICATION_CONFIRMATION_KEY,
+)
+from custom_components.android_device_control.device import AndroidTarget
+from custom_components.android_device_control.find_phone import FindPhoneManager
+from custom_components.android_device_control.notifications import (
+    NotificationManager,
+    notification_payload,
+)
+
+from .test_find_phone import options
+from .test_notifications import FakeHass, Recorder
+
+PHONE = AndroidTarget("phone", "Pixel", "webhook-phone", "mobile_app_pixel")
+RELAY = os.environ.get("ADC_RELAY_PATH")
+
+
+@pytest.mark.skipif(not RELAY, reason="Set ADC_RELAY_PATH to the pinned relay as in CI")
+async def test_official_cloud_transform_round_trip(monkeypatch):
+    """Feed v3 service payloads through the same JS as the upstream relay."""
+    hass = FakeHass()
+    hass.data["mobile_app"] = {
+        "devices": {PHONE.webhook_id: SimpleNamespace(id=PHONE.device_id)}
+    }
+    recorder = Recorder()
+    manager = NotificationManager(hass, recorder.send)
+    confirmed = await manager.async_send_confirmed(
+        PHONE, notification_payload({"message": "Check"}, urgent=True), None
+    )
+    prompt = await manager.async_prompt(
+        PHONE,
+        title="Question",
+        message="Respond",
+        tag=None,
+        actions=[{"id": "answer", "title": "Respond"}],
+        text_input=True,
+        confirm_delivery=True,
+    )
+    finder = FindPhoneManager(hass, recorder.send)
+    await finder.async_start(PHONE, options(sound_mode="tts", flashlight=True))
+    await finder.async_shutdown()
+    script = """
+        const relay = require(process.argv[1]);
+        const bodies = JSON.parse(require('fs').readFileSync(0,'utf8'));
+        console.log(JSON.stringify(bodies.map(body=>relay.createPayload({body}).payload)));
+    """
+    node = shutil.which("node")
+    assert node
+    assert RELAY
+    proc = await asyncio.create_subprocess_exec(
+        node,
+        "-e",
+        script,
+        str(Path(RELAY).resolve()),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+    )
+    bodies = [
+        {**body, "registration_info": {"webhook_id": target.webhook_id}}
+        for target, body in recorder.calls
+    ]
+    output, _ = await asyncio.wait_for(
+        proc.communicate(json.dumps(bodies).encode()), 10
+    )
+    assert proc.returncode == 0
+    urgent, reply, wake, torch, control, speech = json.loads(output)
+    for result in (urgent, wake, torch, control, speech):
+        assert result["android"] == {"ttl": 1, "priority": "high"}
+    assert "command" not in wake["data"]
+    assert reply["data"]["action_1_behavior"] == "textInput"
+    for result in (urgent, reply):
+        data = result["data"]
+        assert NOTIFICATION_CONFIRMATION_KEY not in data
+        assert data["confirmation"] == "true"
+        await manager._async_handle_received(SimpleNamespace(data=data))
+    assert [(name, data["session_id"]) for name, data in hass.bus.fired] == [
+        (EVENT_NOTIFICATION_RECEIVED, confirmed.session_id),
+        (EVENT_NOTIFICATION_RECEIVED, prompt.session_id),
+    ]
+
+    # The relay removes the custom stop metadata. The webhook still identifies
+    # the correct registration after the in-memory manager is replaced.
+    monkeypatch.setattr(find_phone, "resolve_android_targets", lambda *_: [PHONE])
+    restarted = FindPhoneManager(hass, recorder.send)
+    data = control["data"]
+    recorder.calls.clear()
+    await restarted._async_handle_notification_action(
+        SimpleNamespace(data={**data, "action": data["action_1_key"]})
+    )
+    assert [body["message"] for _, body in recorder.calls] == ["clear_notification"] * 2
+    await manager.async_shutdown()
+
+
+async def test_cloud_receipts_cannot_cross_sessions_or_devices():
+    recorder = Recorder()
+    hass = FakeHass()
+    manager = NotificationManager(hass, recorder.send)
+    one, two = [
+        await manager.async_send_confirmed(PHONE, {"message": "Update"}, "same")
+        for _ in range(2)
+    ]
+    remote = recorder.calls[1][1]["data"]["titleLocKey"]
+    for invalid in (
+        {"tag": "same", "webhook_id": PHONE.webhook_id},
+        {"titleLocKey": remote, "webhook_id": "other"},
+        {"titleLocKey": remote, NOTIFICATION_CONFIRMATION_KEY: one.session_id},
+    ):
+        await manager._async_handle_received(SimpleNamespace(data=invalid))
+    assert not hass.bus.fired
+    for _ in range(2):
+        await manager._async_handle_received(
+            SimpleNamespace(data={"titleLocKey": remote})
+        )
+    assert [data["session_id"] for _, data in hass.bus.fired] == [two.session_id]
+    assert list(manager.confirmations) == [one.session_id]

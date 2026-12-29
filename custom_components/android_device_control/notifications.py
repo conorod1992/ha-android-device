@@ -18,7 +18,7 @@ from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import Event, HomeAssistant
 from homeassistant.helpers.storage import Store
 
-from .commands import payload
+from .commands import IMMEDIATE_DELIVERY, payload
 from .const import (
     ACK_NOTIFICATION_ACTION_PREFIX,
     DATA_NOTIFICATION_MANAGER,
@@ -54,6 +54,32 @@ STORE_KEY = f"{DOMAIN}.notification_sessions"
 SESSION_TTL = 24 * 60 * 60
 
 
+# FCM relay allowlists titleLocKey, which Companion leaves untouched in
+# notification data. Namespace the value and continue reading v2 local receipts.
+RELAY_RECEIPT_KEY = "titleLocKey"
+RELAY_PREFIX = "adc:"
+
+
+def receipt_fields(session_id: str) -> dict[str, Any]:
+    """Carry one unique per-send identity through both push transports."""
+    return {
+        "confirmation": True,
+        NOTIFICATION_CONFIRMATION_KEY: session_id,
+        RELAY_RECEIPT_KEY: RELAY_PREFIX + session_id,
+    }
+
+
+def _receipt_id(event: Event) -> str | None:
+    local = event.data.get(NOTIFICATION_CONFIRMATION_KEY)
+    remote = event.data.get(RELAY_RECEIPT_KEY)
+    if isinstance(remote, str) and remote.startswith(RELAY_PREFIX):
+        remote = remote.removeprefix(RELAY_PREFIX)
+        if local is not None and local != remote:
+            return None
+        return remote
+    return local if isinstance(local, str) else None
+
+
 def notification_payload(
     data: dict[str, Any], *, urgent: bool = False
 ) -> dict[str, Any]:
@@ -72,7 +98,7 @@ def notification_payload(
     if data.get("confirm_delivery", False):
         notification_data["confirmation"] = True
     if urgent:
-        notification_data.update({"ttl": 0, "priority": "high"})
+        notification_data.update(IMMEDIATE_DELIVERY)
     if notification_data:
         result["data"] = notification_data
     return result
@@ -472,8 +498,7 @@ class NotificationManager:
         if show_in_android_auto:
             notification_data["car_ui"] = True
         if confirm_delivery:
-            notification_data["confirmation"] = True
-            notification_data[NOTIFICATION_CONFIRMATION_KEY] = session_id
+            notification_data.update(receipt_fields(session_id))
             self._add_confirmation(session_id, target, tag)
             await self._async_save()
         try:
@@ -504,12 +529,7 @@ class NotificationManager:
         session = self._add_confirmation(session_id, target, tag)
         correlated_payload = dict(notify_payload)
         notification_data = dict(correlated_payload.get("data", {}))
-        notification_data.update(
-            {
-                "confirmation": True,
-                NOTIFICATION_CONFIRMATION_KEY: session_id,
-            }
-        )
+        notification_data.update(receipt_fields(session_id))
         correlated_payload["data"] = notification_data
         await self._async_save()
         try:
@@ -680,8 +700,7 @@ class NotificationManager:
             "tag": session.options.tag,
             "channel": session.options.channel,
             "importance": "high",
-            "ttl": 0,
-            "priority": "high",
+            **IMMEDIATE_DELIVERY,
             "sticky": "true",
             "actions": [
                 {
@@ -745,12 +764,12 @@ class NotificationManager:
     async def _async_handle_received(self, event: Event) -> None:
         """Translate only confirmations requested by this integration."""
         await self._async_ensure_loaded()
-        session_id = event.data.get(NOTIFICATION_CONFIRMATION_KEY)
-        if not isinstance(session_id, str) or not session_id:
+        session_id = _receipt_id(event)
+        if not session_id or (session := self.confirmations.get(session_id)) is None:
             return
-        session = self.confirmations.pop(session_id, None)
-        if session is None:
+        if event.data.get("webhook_id") not in (None, session.target.webhook_id):
             return
+        del self.confirmations[session_id]
         await self._async_save()
         if session.created_at < time.time() - SESSION_TTL:
             return

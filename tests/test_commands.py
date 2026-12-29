@@ -33,11 +33,16 @@ def test_toggle_payload() -> None:
 
 
 def test_tts_payload_uses_only_official_playback_fields() -> None:
-    assert tts_payload("Hello") == {"message": "TTS", "data": {"tts_text": "Hello"}}
+    assert tts_payload("Hello") == {
+        "message": "TTS",
+        "data": {"tts_text": "Hello", "priority": "high", "ttl": 1},
+    }
     assert tts_payload("Warning", "alarm_max") == {
         "message": "TTS",
         "data": {
             "tts_text": "Warning",
+            "priority": "high",
+            "ttl": 1,
             "media_stream": "alarm_stream_max",
         },
     }

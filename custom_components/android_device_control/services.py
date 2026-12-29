@@ -30,6 +30,7 @@ from .commands import (
     VOLUME_STREAMS,
     WEEKDAY_NUMBERS,
     ble_configuration_payload,
+    delivery_payload,
     dismiss_alarm_payload,
     dismiss_expired_timers_payload,
     intent_payload,
@@ -277,7 +278,7 @@ async def _async_send(
     _LOGGER.debug("Dispatching to Android device %s", target.device_id)
     if target.wear_os:
         validate_wear_payload(target, notify_payload)
-    service_data = dict(notify_payload)
+    service_data = delivery_payload(notify_payload)
     service_data["target"] = [target.webhook_id]
     if validate_delivery_route(hass, target):
         await mobile_app_sender(hass)(**service_data)
@@ -640,6 +641,7 @@ async def _async_find_phone(hass: HomeAssistant, call: ServiceCall) -> None:
     options = FindPhoneOptions(
         wake_screen=data["wake_screen"],
         flashlight=data["flashlight"],
+        turn_off_flashlight=data["turn_off_flashlight"],
         sound_mode=data["sound_mode"],
         message=data["message"],
         repeat=data["repeat"],
@@ -712,6 +714,7 @@ def _register_find_phone_services(hass: HomeAssistant) -> None:
             {
                 vol.Optional("wake_screen", default=True): cv.boolean,
                 vol.Optional("flashlight", default=False): cv.boolean,
+                vol.Optional("turn_off_flashlight", default=False): cv.boolean,
                 vol.Optional("sound_mode", default="ringtone"): vol.In(
                     {"ringtone", "tts"}
                 ),

@@ -118,7 +118,7 @@ def test_normal_and_urgent_notification_payloads() -> None:
             "timeout": 600,
         },
     }
-    assert urgent["data"] | {"ttl": 0, "priority": "high"} == urgent["data"]
+    assert urgent["data"] | {"ttl": 1, "priority": "high"} == urgent["data"]
 
 
 def test_action_validation_normalizes_and_rejects_unsafe_choices() -> None:
@@ -378,7 +378,7 @@ async def test_acknowledgement_repeats_immediately_then_stops_at_maximum(
     assert session.attempts_sent == 3
     assert len(recorder.calls) == 4
     assert manager.acknowledgements == {}
-    assert all(call[1]["data"]["ttl"] == 0 for call in recorder.calls[:3])
+    assert all(call[1]["data"]["ttl"] == 1 for call in recorder.calls[:3])
     assert recorder.calls[-1][1]["message"] == "clear_notification"
 
 

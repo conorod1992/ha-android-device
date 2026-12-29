@@ -121,7 +121,7 @@ async def test_normal_and_urgent_notification_services_return_dispatch_status(
     assert hass.services.calls[-1][2]["data"] == {
         "channel": "Urgent",
         "importance": "high",
-        "ttl": 0,
+        "ttl": 1,
         "priority": "high",
     }
 
@@ -557,6 +557,20 @@ async def test_every_action_payload(
     hass: SimpleNamespace, service: str, data: dict, expected: dict
 ) -> None:
     outgoing = await call_action(hass, service, data)
+    if expected["message"] == "TTS":
+        expected["data"].update(priority="high", ttl=1)
+    if expected["message"].startswith("command_") and service not in {
+        "update_sensors",
+        "set_high_accuracy_mode",
+        "set_high_accuracy_interval",
+        "set_ble_transmitter",
+        "configure_ble_transmitter",
+        "set_beacon_monitor",
+        "set_persistent_connection",
+    }:
+        expected.setdefault("data", {})["priority"] = "high"
+        if service in {"turn_screen_on", "stop_tts", "media_control"}:
+            expected["data"]["ttl"] = 1
     assert {key: outgoing[key] for key in expected} == expected
     assert outgoing["target"] == ["webhook-phone"]
 
@@ -622,7 +636,7 @@ async def test_speak_payload_and_dispatch(
     )
     assert outgoing == {
         "message": "TTS",
-        "data": expected_data,
+        "data": {**expected_data, "priority": "high", "ttl": 1},
         "target": ["webhook-phone"],
     }
 
@@ -715,6 +729,7 @@ async def test_find_phone_defaults_to_immediate_ringtone_notification(
     ]
     assert hass.services.calls[0][2] == {
         "message": "command_screen_on",
+        "data": {"priority": "high", "ttl": 1},
         "target": ["webhook-phone"],
     }
     ringtone = hass.services.calls[-1][2]
@@ -722,7 +737,7 @@ async def test_find_phone_defaults_to_immediate_ringtone_notification(
     assert {
         key: ringtone["data"][key] for key in ("ttl", "priority", "channel", "tag")
     } == {
-        "ttl": 0,
+        "ttl": 1,
         "priority": "high",
         "channel": "alarm_stream",
         "tag": "android_device_control_find_phone",
@@ -763,6 +778,8 @@ async def test_find_phone_tts_default_and_custom_message(
         "message": "TTS",
         "data": {
             "tts_text": message,
+            "priority": "high",
+            "ttl": 1,
             "media_stream": "alarm_stream_max",
         },
         "target": ["webhook-phone"],
