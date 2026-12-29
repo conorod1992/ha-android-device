@@ -60,6 +60,7 @@ class PromptSession:
     multiple: bool = False
     sticky: bool = False
     pending: bool = False
+    dispatching: bool = False
     closed: bool = False
 
     @property
@@ -73,7 +74,7 @@ class PromptSession:
     def persist(self) -> bool:
         """A waiting script cannot survive a restart."""
         return not (
-            self.pending or self.closed or (self.group and self.group.transient)
+            self.closed or (self.group and (self.group.transient or self.group.winner))
         )
 
 

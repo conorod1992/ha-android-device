@@ -507,9 +507,10 @@ data:
   tag: freezer-door
 ```
 
-An acknowledgement clears that device’s alert. With `first_response_wins: true` it also stops and clears the others. Replacing a device’s notification with the same tag retires its previous session. Keep unrelated tags distinct.
+The acknowledgement event fires as soon as the integration retires the alert, before waiting for phone cleanup. An acknowledgement clears that device’s alert. With `first_response_wins: true` it also stops and clears the others. Replacing a device’s notification with the same tag retires its previous session. Keep unrelated tags distinct.
 
 - **Expiry** fires once per device with `reason`, `attempts`, `tag`, `device_id` and `session_id`. Reasons are `attempts_exhausted`, `deadline_reached` and `restart`. A retained button can still acknowledge within 24 hours of the first attempt. Set `clear_on_expiry: true` to request removal at the end of the schedule.
+- **Recovery during a send** saves button identities before dispatch. A reported dispatch failure restores the previous owner. If Home Assistant stops while a send is in flight, it treats the newest send as potentially delivered. It does not replay the initial message. Script waits are temporary and do not resume.
 - **Restart or reload** stops repeating by default and reports `restart`. There is no automatic clearing at startup. Set `resume_after_restart: true` to resume at the current slot, skip missed retries and keep the original deadline. This saves the title, message and repeat options in HA storage until the repeats end.
 - **Escalation** can change the final repeat’s channel with `escalation_channel` or speak the message at maximum alarm volume with `escalation_speech: true`. These options need at least two attempts. To notify a backup person, use the [escalation blueprint](blueprints/automation/escalate_android_alert.yaml) or [a custom automation](docs/NOTIFICATION_EXAMPLES.md#escalate-to-another-person).
 

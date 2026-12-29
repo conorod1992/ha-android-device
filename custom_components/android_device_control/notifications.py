@@ -274,8 +274,32 @@ class NotificationManager:
         """Validate and restore only minimal, unexpired session metadata."""
         cutoff = time.time() - SESSION_TTL
         groups: dict[str, ResponseGroup] = {}
-        prompt_items = raw.get("prompts", [])
-        for item in prompt_items if isinstance(prompt_items, list) else []:
+        self._restore_confirmations(raw, cutoff)
+        alerts = raw.get("acknowledgements")
+        if isinstance(alerts, list):
+            self._restore_alerts(
+                alerts[-MAX_PERSISTED_ACKNOWLEDGEMENTS:], groups, cutoff
+            )
+        # The dispatch journal contains only sends that acquired their tag.
+        # Treat these as potentially delivered, without replaying the send.
+        self._restore_prompts(raw.get("prompts"), groups, cutoff)
+        for key in self.acknowledgements:
+            self._retire_prompts(key)
+        for late in self.stale_acknowledgements.values():
+            self._retire_prompts(late.key)
+        self._restore_prompts(raw.get("pending_prompts"), groups, cutoff, pending=True)
+
+    def _restore_prompts(
+        self,
+        items: Any,
+        groups: dict[str, ResponseGroup],
+        cutoff: float,
+        *,
+        pending: bool = False,
+    ) -> None:
+        if not isinstance(items, list):
+            return
+        for item in items[-MAX_PROMPT_SESSIONS:]:
             try:
                 session = PromptSession(
                     session_id=item["session_id"],
@@ -301,19 +325,16 @@ class NotificationManager:
                         for token, action_id in session.actions_by_token.items()
                     )
                 ):
+                    if pending and session.display_tag:
+                        key = (session.target.device_id, session.display_tag)
+                        self._retire_prompts(key)
+                        self._forget_late_actions(key)
+                        self.acknowledgements.pop(key, None)
                     self.prompts[session.session_id] = session
-            except (KeyError, TypeError, ValueError):
+            except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
                 continue
         while len(self.prompts) > MAX_PROMPT_SESSIONS:
             self.prompts.popitem(last=False)
-
-        self._restore_confirmations(raw, cutoff)
-
-        alerts = raw.get("acknowledgements")
-        if isinstance(alerts, list):
-            self._restore_alerts(
-                alerts[-MAX_PERSISTED_ACKNOWLEDGEMENTS:], groups, cutoff
-            )
 
     def _restore_alerts(
         self, items: list[Any], groups: dict[str, ResponseGroup], cutoff: float
@@ -374,11 +395,21 @@ class NotificationManager:
             for item in self.stale_acknowledgements.values()
             if not (item.group and item.group.winner)
         ]
-        records.extend(
-            ack_to_dict(session)
-            for session in self.acknowledgements.values()
+        # A first dispatch owns its slot in the on-disk snapshot. The old
+        # owner stays live in memory until success, so a failed replacement
+        # can roll back without losing its button or repeat schedule.
+        owners = self.acknowledgements.copy()
+        owners.update(
+            (session.key, session)
+            for session in self._pending_acknowledgements.values()
             if not (session.options.group and session.options.group.winner)
         )
+        for session in owners.values():
+            if session.options.group and session.options.group.winner:
+                continue
+            record = ack_to_dict(session)
+            record["attempts_sent"] = max(1, session.attempts_sent)
+            records.append(record)
         return records[-MAX_PERSISTED_ACKNOWLEDGEMENTS:]
 
     async def _async_save(self) -> None:
@@ -386,13 +417,19 @@ class NotificationManager:
         self._prune_expired()
         if self._closing or self._store is None or not self._loaded:
             return
+        pending = [
+            prompt_to_dict(item)
+            for item in self.prompts.values()
+            if item.pending and item.dispatching and item.persist
+        ]
         try:
             await self._store.async_save(
                 {
+                    **({"pending_prompts": pending} if pending else {}),
                     "prompts": [
                         prompt_to_dict(item)
                         for item in self.prompts.values()
-                        if item.persist
+                        if not item.pending and item.persist
                     ],
                     "confirmations": [
                         confirmation_to_dict(item)
@@ -464,7 +501,6 @@ class NotificationManager:
             if confirm_delivery:
                 notification_data.update(receipt_fields(session_id))
                 self._add_confirmation(session_id, target, tag)
-                await self._async_save()
             ensure_running(self._closing)
             await self.async_send_notification(
                 target,
@@ -522,15 +558,13 @@ class NotificationManager:
         ensure_running(self._closing)
         tag = body.get("data", {}).get("tag")
         if not tag:
-            await self._send(target, body)
+            await self._async_dispatch_prompt_or_display(target, body, prompt)
             return
         await self._async_ensure_loaded()
         key = (target.device_id, tag)
         async with self._ack_locks.get(key):
             ensure_running(self._closing)
-            if prompt and (prompt.closed or (prompt.group and prompt.group.winner)):
-                raise HomeAssistantError("Question already closed")
-            await self._send(target, body)
+            await self._async_dispatch_prompt_or_display(target, body, prompt)
             ensure_running(self._closing)
             changed = self._forget_late_actions(key)
             if self._retire_prompts(key) or changed:
@@ -538,6 +572,19 @@ class NotificationManager:
             # A deliberately reused tag must not be overwritten on the next repeat.
             if alert := self.acknowledgements.get(key):
                 await self._async_stop_acknowledgement_locked(alert, clear=False)
+
+    async def _async_dispatch_prompt_or_display(
+        self, target: AndroidTarget, body: dict[str, Any], prompt: PromptSession | None
+    ) -> None:
+        """Save actionable tokens before Companion can display their buttons."""
+        if prompt:
+            if prompt.persist:
+                prompt.dispatching = True
+                await self._async_save()
+            ensure_running(self._closing)
+            if prompt.closed or (prompt.group and prompt.group.winner):
+                raise HomeAssistantError("Question already closed")
+        await self._send(target, body)
 
     def _retire_prompts(self, key: tuple[str, str]) -> bool:
         changed = False
@@ -585,6 +632,11 @@ class NotificationManager:
             self.confirmations.popitem(last=False)
         return session
 
+    def _ensure_alert_open(self, options: AcknowledgementOptions) -> None:
+        ensure_running(self._closing)
+        if options.group and options.group.winner:
+            raise HomeAssistantError("Alert already acknowledged")
+
     async def async_start_acknowledgement(
         self,
         target: AndroidTarget,
@@ -595,9 +647,7 @@ class NotificationManager:
         key = (target.device_id, options.tag)
         old: AcknowledgementSession | None = None
         async with self._ack_locks.get(key):
-            ensure_running(self._closing)
-            if options.group and options.group.winner:
-                raise HomeAssistantError("Alert already acknowledged")
+            self._ensure_alert_open(options)
             old = self.acknowledgements.get(key)
             # Other tags can be awaiting their first dispatch. Reserve their
             # slots too, counting replacements of active tags only once.
@@ -623,28 +673,33 @@ class NotificationManager:
             # without retiring the old working session until dispatch succeeds.
             self._pending_acknowledgements[session.action_token] = session
             try:
+                await self._async_save()
+                self._ensure_alert_open(options)
                 await self._send_acknowledgement_attempt(session)
                 ensure_running(self._closing)
-                session.attempts_sent = 1
-                if old is not None:
-                    old.stop_event.set()
-                    if old.task is not None:
-                        old.task.cancel()
-                # Commit the dispatched token before yielding to task retirement
-                # or storage. Caller cancellation must not leave the old,
-                # stopped session owning the replacement's notification.
-                self._forget_late_actions(key)
-                self._retire_prompts(key)
-                self.acknowledgements[key] = session
-                if options.group and options.group.winner:
-                    await self._async_stop_acknowledgement_locked(session, clear=True)
-                else:
-                    self._schedule_alert(session)
-                    await self._async_save()
-                if old is not None and old.task is not None:
-                    await asyncio.gather(old.task, return_exceptions=True)
-            finally:
+            except (Exception, asyncio.CancelledError):
                 self._pending_acknowledgements.pop(session.action_token, None)
+                await self._async_save()
+                raise
+            self._pending_acknowledgements.pop(session.action_token, None)
+            session.attempts_sent = 1
+            if old is not None:
+                old.stop_event.set()
+                if old.task is not None:
+                    old.task.cancel()
+            # Commit the dispatched token before yielding to task retirement
+            # or storage. Caller cancellation must not leave the old,
+            # stopped session owning the replacement's notification.
+            self._forget_late_actions(key)
+            self._retire_prompts(key)
+            self.acknowledgements[key] = session
+            if options.group and options.group.winner:
+                await self._async_stop_acknowledgement_locked(session, clear=True)
+            else:
+                self._schedule_alert(session)
+                await self._async_save()
+            if old is not None and old.task is not None:
+                await asyncio.gather(old.task, return_exceptions=True)
         return session
 
     def _forget_late_actions(self, key: tuple[str, str]) -> bool:
@@ -1023,13 +1078,24 @@ class NotificationManager:
             if late.group and not late.group.claim(late.session_id):
                 return
             if session:
-                await self._async_stop_acknowledgement_locked(session, clear=True)
+                await self._async_stop_acknowledgement_locked(session, clear=False)
             else:
                 del self.stale_acknowledgements[token]
                 await self._async_save()
+            # Claim and persist the whole group before announcing the winner.
+            # Network cleanup can take seconds per phone and must not delay it.
+            self._fire_acknowledged(late)
+            siblings = (
+                self._background(self._async_finish_alert_group(late.group))
+                if late.group and not self._closing
+                else None
+            )
+            if not self._closing:
                 await self._clear(late.target, late.tag)
-        if late.group:
-            await self._async_finish_alert_group(late.group)
+        if siblings:
+            await siblings
+
+    def _fire_acknowledged(self, late: StaleAcknowledgement) -> None:
         self.hass.bus.async_fire(
             EVENT_NOTIFICATION_ACKNOWLEDGED,
             {
