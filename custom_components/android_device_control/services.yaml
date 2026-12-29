@@ -23,11 +23,17 @@ set_volume:
           translation_key: volume_stream
           options: [alarm, call, dtmf, media, notification, ring, system, assistant]
     level:
-      required: true
       selector:
         number:
           min: 0
           mode: box
+    percentage:
+      selector:
+        number:
+          min: 0
+          max: 100
+          step: 1
+          unit_of_measurement: "%"
 
 set_do_not_disturb:
   fields:

@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 import voluptuous as vol
@@ -15,7 +15,9 @@ from custom_components.android_device_control import (
     async_remove_entry,
     async_setup_entry,
     async_unload_entry,
+    audio,
 )
+from custom_components.android_device_control import services as services_module
 from custom_components.android_device_control.const import (
     DATA_FIND_PHONE_MANAGER,
     DATA_NOTIFICATION_MANAGER,
@@ -435,3 +437,51 @@ async def test_pending_script_action_resolves_on_unload(server, service):
         result = result["devices"][0]
     assert result["status"] == "cancelled"
     assert not manager._waiters
+
+
+@pytest.mark.parametrize(
+    ("percentage", "expected"), [(0, [1, 0]), (50, [4, 8]), ("100", [7, 15])]
+)
+async def test_percentages_use_per_phone_sensor_bounds_and_ignore_wrong_devices(
+    server, monkeypatch, percentage, expected, caplog
+):
+    hass, calls = server
+    await async_setup_entry(hass, entry())
+    targets = {
+        key: AndroidTarget(key, key, "hook-" + key, "mobile_app_" + key)
+        for key in ("first", "second", "mismatch", "disabled")
+    }
+    monkeypatch.setattr(
+        services_module,
+        "resolve_android_targets",
+        lambda _hass, ids: [targets[i] for i in ids],
+    )
+    ids = {f"hook-{key}_volume_music": f"sensor.renamed_{key}" for key in targets}
+    entries = {
+        entity: SimpleNamespace(
+            device_id="other" if key == "mismatch" else key, disabled=key == "disabled"
+        )
+        for key, entity in zip(targets, ids.values(), strict=True)
+    }
+    registry = SimpleNamespace(
+        async_get_entity_id=lambda domain, platform, unique_id: ids[unique_id],
+        async_get=entries.get,
+    )
+    monkeypatch.setattr(audio.er, "async_get", lambda _hass: registry)
+    hass.states.async_set("sensor.renamed_first", "3", {"min": 1, "max": 7})
+    hass.states.async_set("sensor.renamed_second", "5.0", {"min": 0, "max": 15})
+
+    async def record(call):
+        calls.append(call)
+
+    for target in targets.values():
+        hass.services.async_register("notify", target.notify_service, record)
+    await hass.services.async_call(
+        DOMAIN,
+        "set_volume",
+        {"device_id": list(targets), "stream": "media", "percentage": percentage},
+        blocking=True,
+    )
+    assert [call.data["data"]["command"] for call in calls] == expected
+    assert "mismatch" in caplog.text
+    assert "disabled" in caplog.text

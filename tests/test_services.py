@@ -5,9 +5,10 @@ from types import SimpleNamespace
 
 import pytest
 import voluptuous as vol
-from homeassistant.core import ServiceCall, SupportsResponse
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.core import ServiceCall, State, SupportsResponse
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
+from custom_components.android_device_control import audio
 from custom_components.android_device_control import services as services_module
 from custom_components.android_device_control.const import DOMAIN
 from custom_components.android_device_control.device import AndroidTarget
@@ -1098,4 +1099,55 @@ async def test_extra_notification_options(hass, service):
 async def test_reserved_and_unsafe_presentation_fields(hass, fields):
     with pytest.raises(HomeAssistantError):
         await call_action(hass, "notify", {"message": "Test", **fields})
+    assert not hass.services.calls
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {},
+        {"percentage": 101},
+        {"percentage": True},
+        {"percentage": -1},
+        {"percentage": 10.2},
+        {"percentage": 50, "level": 4},
+    ],
+)
+async def test_set_volume_requires_exactly_one_valid_unit(hass, fields):
+    with pytest.raises(vol.Invalid):
+        hass.services.schemas["set_volume"](
+            {"stream": "call", "device_id": "phone", **fields}
+        )
+
+
+@pytest.mark.parametrize(
+    ("level", "low", "high"),
+    [
+        ("unavailable", 0, 10),
+        ("unknown", 0, 10),
+        ("1", 0, None),
+        ("1", True, 4),
+        ("1", 1, 1),
+        ("0", 1, 4),
+        ("11", 0, 10),
+        ("1", 1, "inf"),
+        ("2", 1, 4.5),
+    ],
+)
+def test_malformed_volume_sensor_data_cannot_guess_bounds(level, low, high):
+    assert (
+        audio.read_volume(State("sensor.audio", level, {"min": low, "max": high}))
+        is None
+    )
+
+
+async def test_missing_volume_sensor_explains_absolute_alternative(hass, monkeypatch):
+    monkeypatch.setattr(
+        audio.er,
+        "async_get",
+        lambda _hass: SimpleNamespace(async_get_entity_id=lambda *_: None),
+    )
+    with pytest.raises(ServiceValidationError) as err:
+        await call_action(hass, "set_volume", {"stream": "media", "percentage": 50})
+    assert err.value.translation_key == "volume_sensor_unavailable"
     assert not hass.services.calls

@@ -18,6 +18,7 @@ from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 
 from .apps import packages_for, resolve_app
+from .audio import volume_level
 from .commands import (
     ALARM_SEARCH_MODES,
     BLE_SETTINGS,
@@ -104,6 +105,7 @@ PACKAGE_ID_PATTERN = re.compile(
 )
 LIVE_UPDATE_TAG_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 MAX_ACTION_LABEL_LENGTH = 80
+MAX_PERCENTAGE = 100
 
 
 def _device_ids(value: Any) -> list[str]:
@@ -734,13 +736,23 @@ async def _async_handle(
         *(sender(target, notify_payload) for target in targets),
         return_exceptions=True,
     )
+    _check_dispatch(notify_payload["message"], targets, results, resolution_failures)
+
+
+def _check_dispatch(
+    message: str,
+    targets: list[AndroidTarget],
+    results: list[Any],
+    resolution_failures: list[dict[str, Any]],
+) -> None:
+    """Report partial failures and fail the action if no device received a dispatch."""
     dispatch_failures = _result_failures(targets, results)
     failures = resolution_failures + dispatch_failures
     if len(dispatch_failures) == len(targets):
         device_names = _failure_device_names(failures)
         _LOGGER.warning(
             "Android command %s failed for %s",
-            notify_payload["message"],
+            message,
             device_names,
         )
         raise HomeAssistantError(
@@ -748,7 +760,47 @@ async def _async_handle(
             translation_key="dispatch_failed",
             translation_placeholders={"devices": device_names},
         )
-    _log_partial_failures(f"Android command {notify_payload['message']}", failures)
+    _log_partial_failures(f"Android command {message}", failures)
+
+
+def _percentage(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise vol.Invalid("Use a whole percentage from 0 to 100")
+    try:
+        number = float(value)
+    except (ValueError, OverflowError) as err:
+        raise vol.Invalid("Use a whole percentage from 0 to 100") from err
+    if not number.is_integer() or not 0 <= number <= MAX_PERCENTAGE:
+        raise vol.Invalid("Use a whole percentage from 0 to 100")
+    return int(number)
+
+
+async def _async_set_volume(hass: HomeAssistant, call: ServiceCall) -> None:
+    """Resolve stream limits separately for each targeted device."""
+    targets, failures = _resolve_targets_independently(hass, call.data[ATTR_DEVICE_ID])
+    stream = call.data["stream"]
+
+    async def send(target: AndroidTarget) -> None:
+        level = (
+            call.data["level"]
+            if "level" in call.data
+            else volume_level(hass, target, stream, call.data["percentage"])
+        )
+        await _async_send(
+            hass,
+            target,
+            payload(
+                "command_volume_level",
+                {"command": level, "media_stream": VOLUME_STREAMS[stream]},
+            ),
+        )
+
+    results = await asyncio.gather(
+        *(send(target) for target in targets), return_exceptions=True
+    )
+    if len(results) == 1 and isinstance(results[0], ServiceValidationError):
+        raise results[0]
+    _check_dispatch("command_volume_level", targets, results, failures)
 
 
 async def _async_handle_with_response(
@@ -1145,21 +1197,17 @@ def async_register_services(
         _schema({vol.Required("mode"): vol.In(RINGER_MODES)}),
         lambda data: payload("command_ringer_mode", {"command": data["mode"]}),
     )
-    _register(
+    stream = {vol.Required("stream"): vol.In(VOLUME_STREAMS)}
+    _register_action(
         hass,
         SERVICE_SET_VOLUME,
-        _schema(
-            {
-                vol.Required("stream"): vol.In(VOLUME_STREAMS),
-                vol.Required("level"): vol.All(vol.Coerce(int), vol.Range(min=0)),
-            }
-        ),
-        lambda data: payload(
-            "command_volume_level",
-            {
-                "media_stream": VOLUME_STREAMS[data["stream"]],
-                "command": data["level"],
-            },
+        partial(_async_set_volume, hass),
+        schema=vol.Any(
+            _schema(
+                stream
+                | {vol.Required("level"): vol.All(vol.Coerce(int), vol.Range(min=0))}
+            ),
+            _schema(stream | {vol.Required("percentage"): _percentage}),
         ),
     )
     _register(
