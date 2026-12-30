@@ -49,6 +49,7 @@ from .runtime import (
 from .sessions import (
     AcknowledgementOptions,
     AcknowledgementSession,
+    BackupPlan,
     ConfirmationSession,
     PromptSession,
     ResponseGroup,
@@ -724,6 +725,35 @@ class NotificationManager:
             self.confirmations.popitem(last=False)
         return session
 
+    def _backup_conflict(
+        self,
+        key: tuple[str, str],
+        options: AcknowledgementOptions,
+        started_at: float | None,
+    ) -> bool:
+        """Allow only an older retained backup from the same explicit selection."""
+        if key in self.acknowledgements or any(
+            (item.target.device_id, item.display_tag) == key
+            for item in self.prompts.values()
+        ):
+            return True
+        origin = options.origin
+        return any(
+            item.key == key
+            and not (
+                origin
+                and not origin.generated_tag
+                and item.origin
+                and item.origin.backup
+                and not item.origin.generated_tag
+                and item.origin.selection == origin.selection
+                and item.origin.group_id != origin.group_id
+                and started_at is not None
+                and item.created_at <= started_at
+            )
+            for item in self.stale_acknowledgements.values()
+        )
+
     def _has_active_primary(self, group: ResponseGroup | None) -> bool:
         """Only a live primary can bring a new backup into an alert."""
         return any(
@@ -763,16 +793,7 @@ class NotificationManager:
             if (
                 options.origin
                 and options.origin.backup
-                and (
-                    old
-                    or any(
-                        item.key == key for item in self.stale_acknowledgements.values()
-                    )
-                    or any(
-                        (item.target.device_id, item.display_tag) == key
-                        for item in self.prompts.values()
-                    )
-                )
+                and self._backup_conflict(key, options, started_at)
             ):
                 raise HomeAssistantError(
                     "Backup tag already belongs to another notification"
@@ -793,6 +814,10 @@ class NotificationManager:
             # handler find this token and wait for ownership under the key lock,
             # without retiring the old working session until dispatch succeeds.
             self._pending_acknowledgements[session.action_token] = session
+            # Transfer this device from the queued plan to the send journal
+            # in one snapshot. A restart must never dispatch both.
+            if started_at is not None and options.group and options.group.backup_plan:
+                options.group.backup_plan.pending.discard(target.device_id)
             try:
                 await self._async_save()
                 self._ensure_alert_open(options)
@@ -951,6 +976,7 @@ class NotificationManager:
         """Use the original schedule, skipping missed slots after downtime."""
         if resumed:
             await self._startup.wait()
+            self._launch_backups(session.options)
         options = session.options
         while not session.stop_event.is_set():
             session.rescheduled.clear()
@@ -986,12 +1012,20 @@ class NotificationManager:
                     await self._async_expire_locked(session)
                     return
                 session.snoozed = False
-                await self._async_repeat_once(session)
+                self._reserve_backups(session)
+                # Record the consumed slot and any queued escalation together
+                # before a push or final spoken alert can reach the phone.
                 session.next_slot += 1
                 session.attempts_sent += 1
                 await self._async_save()
+                if self._closing or (options.group and options.group.winner):
+                    return
+                if session.stop_requests:
+                    continue
+                self._launch_backups(options)
+                await self._async_repeat_once(session)
 
-    def _schedule_backups(self, session: AcknowledgementSession) -> None:
+    def _reserve_backups(self, session: AcknowledgementSession) -> None:
         """Reserve one escalation across all primaries before yielding to a send."""
         options = session.options
         group, origin = options.group, options.origin
@@ -1005,36 +1039,56 @@ class NotificationManager:
         ):
             return
         group.backup_started = True
-        remaining = options.max_attempts - session.next_slot
+        group.backup_plan = BackupPlan(
+            session.created_at,
+            session.schedule_shift + session.next_slot * options.repeat_interval,
+            options.max_attempts - session.next_slot,
+            {target.device_id for target in options.backup_targets},
+        )
+
+    def _launch_backups(self, options: AcknowledgementOptions) -> None:
+        """Launch unfinished work once, even when several primaries resume."""
+        group, origin = options.group, options.origin
+        if (
+            self._closing
+            or not options.backup_targets
+            or not origin
+            or not group
+            or group.winner
+            or not (plan := group.backup_plan)
+            or plan.launched
+        ):
+            return
+        plan.launched = True
         # A backup joins only the remaining slots. Never inherit recursive
         # escalation or permission to broadcast speech on a different phone.
         backup = replace(
             options,
             origin=replace(origin, backup=True),
-            max_attempts=remaining,
+            max_attempts=plan.remaining,
             backup_targets=(),
             backup_after=0,
             escalation_speech=False,
         )
-        shift = session.schedule_shift + session.next_slot * options.repeat_interval
         for target in options.backup_targets:
-            self._background(
-                self._async_join_backup(target, backup, session.created_at, shift)
-            )
+            if target.device_id in plan.pending:
+                self._background(self._async_join_backup(target, backup, plan))
 
     async def _async_join_backup(
         self,
         target: AndroidTarget,
         options: AcknowledgementOptions,
-        started_at: float,
-        shift: float,
+        plan: BackupPlan,
     ) -> None:
         """Acquire the backup's own lock without delaying a primary reminder."""
         try:
             await self.async_start_acknowledgement(
-                target, options, started_at=started_at, schedule_shift=shift
+                target, options, started_at=plan.started_at, schedule_shift=plan.shift
             )
         except Exception:  # noqa: BLE001 - a backup cannot interrupt primary repeats
+            if target.device_id in plan.pending and not self._closing:
+                plan.pending.discard(target.device_id)
+                await self._async_save()
             if (
                 not self._closing
                 and not (options.group and options.group.winner)
@@ -1048,8 +1102,7 @@ class NotificationManager:
 
     async def _async_repeat_once(self, session: AcknowledgementSession) -> None:
         options = session.options
-        self._schedule_backups(session)
-        final = session.next_slot == options.max_attempts - 1
+        final = session.next_slot == options.max_attempts
         try:
             await self._send_acknowledgement_attempt(session)
         except Exception:  # noqa: BLE001 - later attempts remain useful
@@ -1061,6 +1114,7 @@ class NotificationManager:
         if (
             final
             and options.escalation_speech
+            and not session.stop_requests
             and not self._closing
             and not (options.group and options.group.winner)
         ):
@@ -1112,7 +1166,7 @@ class NotificationManager:
         self, session: AcknowledgementSession
     ) -> None:
         channel = session.options.channel
-        next_slot = session.following_slot
+        next_slot = session.next_slot
         if (
             next_slot == session.options.max_attempts
             and session.options.escalation_channel

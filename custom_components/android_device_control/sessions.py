@@ -20,6 +20,17 @@ from .const import (
 from .device import AndroidTarget
 
 
+@dataclass(slots=True)
+class BackupPlan:
+    """Original escalation schedule and devices still waiting for a send slot."""
+
+    started_at: float
+    shift: float
+    remaining: int
+    pending: set[str]
+    launched: bool = False
+
+
 @dataclass(slots=True, eq=False)
 class ResponseGroup:
     """Shared across one request. A winner claims it before yielding control."""
@@ -28,6 +39,7 @@ class ResponseGroup:
     winner: str | None = None
     transient: bool = False
     backup_started: bool = False
+    backup_plan: BackupPlan | None = None
     deliveries: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def claim(self, session_id: str) -> bool:
@@ -165,11 +177,6 @@ class AcknowledgementSession:
             + self.options.max_attempts * self.options.repeat_interval,
         )
 
-    @property
-    def following_slot(self) -> int:
-        """Return the next slot after the notification being dispatched."""
-        return self.next_slot + int(self.attempts_sent > 0)
-
     def attempt_ttl_ms(self, now: float) -> int:
         """Give a delayed attempt only the remainder of its scheduled window."""
         options = self.options
@@ -177,14 +184,14 @@ class AcknowledgementSession:
         window = options.expires_after or interval
         if (
             options.expires_after
-            and self.following_slot == options.max_attempts
+            and self.next_slot == options.max_attempts
             and not options.clear_on_expiry
         ):
             # A retained final button remains usable after repeats end.
             until = self.created_at + SESSION_TTL
         else:
             until = min(
-                self.created_at + self.schedule_shift + self.following_slot * interval,
+                self.created_at + self.schedule_shift + self.next_slot * interval,
                 self.expires_at,
             )
         # The relay omits zero. One millisecond requests immediate delivery.
@@ -335,6 +342,18 @@ def ack_to_dict(session: AcknowledgementSession) -> dict[str, Any]:
             "backup_after": options.backup_after,
             "backup_started": bool(options.group and options.group.backup_started),
         }
+        if (
+            options.backup_targets
+            and options.group
+            and (plan := options.group.backup_plan)
+            and plan.pending
+        ):
+            data["resume"]["pending_backups"] = {
+                "started_at": plan.started_at,
+                "shift": plan.shift,
+                "remaining": plan.remaining,
+                "devices": sorted(plan.pending),
+            }
     return data
 
 
@@ -379,6 +398,44 @@ def _restore_backups(
     if len({item.device_id for item in (*backups, stale.target)}) != len(backups) + 1:
         raise ValueError("Duplicate escalation target")
     return backups
+
+
+def _restore_backup_plan(
+    data: dict[str, Any], targets: tuple[AndroidTarget, ...], limit: int, cutoff: float
+) -> BackupPlan | None:
+    """Restrict pending work to the previously selected registrations."""
+    if not targets or not (saved := data.get("pending_backups")):
+        return None
+    start = float(saved["started_at"])
+    shift = float(saved["shift"])
+    remaining = int(saved["remaining"])
+    devices = saved["devices"]
+    if not (
+        cutoff <= start <= cutoff + SESSION_TTL
+        and 0 < shift < SESSION_TTL
+        and 1 <= remaining <= limit - int(data["backup_after"])
+        and isinstance(devices, list)
+        and set(devices) <= {target.device_id for target in targets}
+    ):
+        raise ValueError("Invalid pending backups")
+    return BackupPlan(start, shift, remaining, set(devices))
+
+
+def _restore_escalation(
+    data: dict[str, Any],
+    stale: StaleAcknowledgement,
+    backups: tuple[AndroidTarget, ...],
+    limit: int,
+    cutoff: float,
+) -> None:
+    """Reconnect the shared escalation without relaunching joined phones."""
+    if stale.group and (plan := _restore_backup_plan(data, backups, limit, cutoff)):
+        stale.group.backup_plan = plan
+        stale.group.backup_started = True
+    if stale.group and (
+        data.get("backup_started") is True or (stale.origin and stale.origin.backup)
+    ):
+        stale.group.backup_started = True
 
 
 def restore_acknowledgement(
@@ -471,10 +528,7 @@ def restore_acknowledgement(
         group=stale.group,
         origin=stale.origin,
     )
-    if stale.group and (
-        data.get("backup_started") is True or (stale.origin and stale.origin.backup)
-    ):
-        stale.group.backup_started = True
+    _restore_escalation(data, stale, backups, limit, cutoff)
     return AcknowledgementSession(
         target=stale.target,
         session_id=stale.session_id,
