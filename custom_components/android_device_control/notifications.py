@@ -163,6 +163,7 @@ class NotificationManager:
         )
         self._loaded = self._store is None
         self._last_count: int | None = None
+        self._save_failed = False
         self.reload_alerts: list[dict[str, Any]] | None = None
         self._load_lock = asyncio.Lock()
         self.prompts: OrderedDict[str, PromptSession] = OrderedDict()

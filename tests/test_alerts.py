@@ -26,6 +26,13 @@ from .test_notifications import (
 from .test_session_lifecycle import PHONE, TABLET
 
 
+def test_diagnostics_before_initial_store_load():
+    manager = NotificationManager(FakeHass(), Recorder().send, FakeStore())
+    report = manager.diagnostics()
+    assert report["store_loaded"] is False
+    assert report["last_save_failed"] is False
+
+
 def answer(session):
     return SimpleNamespace(data={"action": session.action_token})
 
