@@ -487,7 +487,7 @@ async def test_older_snooze_survives_missed_push_and_default_restart(
             await asyncio.sleep(0)
         assert session.attempts_sent == 3
         assert recorder.calls[-1][1]["message"] == (
-            "An alert you snoozed needs attention." if restart else "Check the door"
+            "A snoozed alert needs attention." if restart else "Check the door"
         )
         await manager._async_handle_action(event)
         assert not session.snoozed

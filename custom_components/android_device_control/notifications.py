@@ -322,9 +322,9 @@ class NotificationManager:
                     **(raw if isinstance(raw, dict) else {}),
                     "acknowledgements": self.reload_alerts,
                 }
-                self.reload_alerts = None
             if isinstance(raw, dict):
                 self._restore(raw)
+            self.reload_alerts = None
             self._loaded = True
             for session in list(self.acknowledgements.values()):
                 self._schedule_alert(session, resumed=True)
@@ -405,7 +405,9 @@ class NotificationManager:
         seen = set()
         for item in reversed(items):
             try:
-                record = restore_acknowledgement(item, groups, cutoff)
+                record = restore_acknowledgement(
+                    item, groups, cutoff, in_memory=self.reload_alerts is not None
+                )
             except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
                 continue
             if record.key in seen or record.created_at > time.time():
@@ -453,7 +455,7 @@ class NotificationManager:
     def _saved_alerts(self, *, in_memory: bool = False) -> list[dict[str, Any]]:
         # Prefer active alerts over late tokens if the storage bound is reached.
         records = [
-            stale_ack_to_dict(item)
+            stale_ack_to_dict(item, in_memory=in_memory)
             for item in self.stale_acknowledgements.values()
             if not (item.group and item.group.winner)
         ]
@@ -1326,7 +1328,8 @@ class NotificationManager:
             if session.attempts_sent >= session.options.max_attempts
             else "deadline_reached"
         )
-        self._fire_expired(late, reason)
+        if not session.already_expired:
+            self._fire_expired(late, reason)
         if session.options.clear_on_expiry and not self._closing:
             await self._clear(late.target, late.tag)
 
@@ -1401,41 +1404,60 @@ class NotificationManager:
             self._pending_acknowledgements.get(token),
         )
 
+    def _snooze_owner(
+        self, key: tuple[str, str], action: str, token: str, now: float
+    ) -> AcknowledgementSession | None:
+        """Check ownership again under the tag lock before consuming a button."""
+        session = self.acknowledgements.get(key)
+        late = self.stale_acknowledgements.get(action)
+        if (
+            session is None
+            and late
+            and len(self.acknowledgements) < MAX_PERSISTED_ACKNOWLEDGEMENTS
+        ):
+            session = late.reminder_session()
+        if self._closing or session is None or session.action_token != action:
+            return None
+        options = session.options
+        if (
+            (options.group and options.group.winner)
+            or not options.snooze_duration
+            or session.snoozed
+            or session.next_slot > options.max_attempts
+            or (options.clear_on_expiry and now >= session.expires_at)
+            or now + options.snooze_duration >= session.created_at + SESSION_TTL
+        ):
+            return None
+        slot = next(
+            (n for n in session.available_snoozes if token == session.snooze_action(n)),
+            None,
+        )
+        if slot is None:
+            return None
+        session.available_snoozes.remove(slot)
+        session.snooze(now)
+        if session.already_expired:
+            session.available_snoozes.clear()
+            del self.stale_acknowledgements[action]
+            self.acknowledgements[key] = session
+            self._schedule_alert(session)
+        return session
+
     async def _async_handle_snooze(self, token: str, event: Event) -> None:
         """Accept each issued button once, including a delayed earlier push."""
         _, _, action = token.removeprefix(SNOOZE_ACTION_PREFIX).partition("_")
-        session = self._active_token(action)
-        if session is None or event.data.get("webhook_id") not in (
+        owner = self._active_token(action) or self.stale_acknowledgements.get(action)
+        if owner is None or event.data.get("webhook_id") not in (
             None,
-            session.target.webhook_id,
+            owner.target.webhook_id,
         ):
             return
-        async with self._ack_locks.get(session.key):
-            options = session.options
+        async with self._ack_locks.get(owner.key):
             now = time.time()
-            if (
-                self._closing
-                or self.acknowledgements.get(session.key) is not session
-                or (options.group and options.group.winner)
-                or not options.snooze_duration
-                or session.snoozed
-                or session.next_slot > options.max_attempts
-                or now >= session.expires_at
-                or now + options.snooze_duration >= session.created_at + SESSION_TTL
-            ):
+            session = self._snooze_owner(owner.key, action, token, now)
+            if session is None:
                 return
-            slot = next(
-                (
-                    n
-                    for n in session.available_snoozes
-                    if token == session.snooze_action(n)
-                ),
-                None,
-            )
-            if slot is None:
-                return
-            session.available_snoozes.remove(slot)
-            session.snooze(now)
+            options = session.options
             await self._async_save()
             record = StaleAcknowledgement.from_session(session)
             self.hass.bus.async_fire(

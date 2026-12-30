@@ -170,6 +170,7 @@ class AcknowledgementSession:
     schedule_shift: float = 0
     snoozed: bool = False
     extra_reminder: bool = False
+    already_expired: bool = False
     available_snoozes: set[int] = field(default_factory=set)
     initial_error: str | None = None
     stop_requests: int = 0
@@ -263,6 +264,71 @@ class AcknowledgementSession:
         return (self.target.device_id, self.options.tag)
 
 
+REMINDER_MESSAGE = "A snoozed alert needs attention."
+
+
+@dataclass(frozen=True, slots=True)
+class LateReminder:
+    """Keep enough information for one reminder without resuming escalation."""
+
+    duration: float
+    slots: tuple[int, ...]
+    channel: str
+    interval: float
+    window: float | None
+    title: str = "Snoozed alert"
+    message: str = REMINDER_MESSAGE
+    label: str = "Acknowledge"
+
+    @classmethod
+    def from_session(cls, session: AcknowledgementSession) -> LateReminder | None:
+        """Only preserve unspent buttons, never the escalation plan."""
+        opts = session.options
+        if (
+            not opts.snooze_duration
+            or not session.available_snoozes
+            or session.extra_reminder
+        ):
+            return None
+        return cls(
+            opts.snooze_duration,
+            tuple(sorted(session.available_snoozes)),
+            opts.channel,
+            opts.repeat_interval,
+            opts.expires_after,
+            opts.title,
+            opts.message,
+            opts.acknowledgement_label,
+        )
+
+    @classmethod
+    def restore(cls, data: dict[str, Any], memory: bool) -> LateReminder | None:
+        """Discard invalid reminder data without disabling acknowledgement."""
+        try:
+            duration = float(data["duration"])
+            interval = float(data["interval"])
+            slots = tuple(data["slots"])
+            window = data.get("window")
+            if not (
+                MIN_ACK_REPEAT_INTERVAL <= duration <= MAX_ACK_REPEAT_INTERVAL
+                and MIN_ACK_REPEAT_INTERVAL <= interval <= MAX_ACK_REPEAT_INTERVAL
+                and (window is None or 1 <= window <= SESSION_TTL)
+                and slots
+                and all(type(n) is int and 1 <= n < MAX_ACK_ATTEMPTS for n in slots)
+            ):
+                return None
+            fields = (
+                {k: _string(data, k) for k in ("title", "message", "label")}
+                if memory
+                else {}
+            )
+            return cls(
+                duration, slots, _string(data, "channel"), interval, window, **fields
+            )
+        except (ValueError, TypeError, KeyError, OverflowError):
+            return None
+
+
 @dataclass(frozen=True, slots=True)
 class StaleAcknowledgement:
     """Late action token without permission to repeat or clear at startup."""
@@ -275,7 +341,39 @@ class StaleAcknowledgement:
     created_at: float
     group: ResponseGroup | None = None
     restored: bool = True
+    reminder: LateReminder | None = None
     origin: AlertOrigin | None = None
+
+    def reminder_session(self) -> AcknowledgementSession | None:
+        """Reopen only this phone for one final, non-escalating reminder."""
+        info = self.reminder
+        if not info or self.attempts_sent > MAX_ACK_ATTEMPTS:
+            return None
+        options = AcknowledgementOptions(
+            title=info.title,
+            message=info.message,
+            tag=self.tag,
+            channel=info.channel,
+            acknowledgement_label=info.label,
+            repeat_interval=info.interval,
+            max_attempts=self.attempts_sent,
+            snooze_duration=info.duration,
+            expires_after=info.window,
+            group=self.group,
+            origin=self.origin,
+        )
+        return AcknowledgementSession(
+            self.target,
+            self.session_id,
+            self.action_token,
+            options,
+            asyncio.Event(),
+            attempts_sent=self.attempts_sent,
+            created_at=self.created_at,
+            next_slot=self.attempts_sent,
+            available_snoozes=set(info.slots),
+            already_expired=True,
+        )
 
     @property
     def group_id(self) -> str | None:
@@ -301,6 +399,7 @@ class StaleAcknowledgement:
             session.created_at,
             session.options.group,
             restored=False,
+            reminder=LateReminder.from_session(session),
             origin=session.options.origin,
         )
 
@@ -361,7 +460,7 @@ def ack_to_dict(
 ) -> dict[str, Any]:
     """Keep title and message only while resumption is explicitly enabled."""
     data = stale_ack_to_dict(StaleAcknowledgement.from_session(session))
-    data["active"] = True
+    data["active"] = not session.already_expired or session.snoozed or in_memory
     options = session.options
     if options.resume_after_restart or in_memory or session.snoozed:
         data["resume"] = {
@@ -383,6 +482,7 @@ def ack_to_dict(
             "snoozed": session.snoozed,
             "available_snoozes": sorted(session.available_snoozes),
             "extra_reminder": session.extra_reminder,
+            "already_expired": session.already_expired,
             "backup_targets": [
                 target_to_dict(target) for target in options.backup_targets
             ],
@@ -394,7 +494,7 @@ def ack_to_dict(
             # out of storage unless message persistence was explicitly enabled.
             data["resume"].update(
                 title="Snoozed alert",
-                message="An alert you snoozed needs attention.",
+                message=REMINDER_MESSAGE,
                 acknowledgement_label="Acknowledge",
                 snooze_label=None,
                 escalation_speech=False,
@@ -414,9 +514,11 @@ def ack_to_dict(
     return data
 
 
-def stale_ack_to_dict(stale: StaleAcknowledgement) -> dict[str, Any]:
+def stale_ack_to_dict(
+    stale: StaleAcknowledgement, *, in_memory: bool = False
+) -> dict[str, Any]:
     """No cleanup is scheduled from a late-action record."""
-    return {
+    record: dict[str, Any] = {
         "target": target_to_dict(stale.target),
         "session_id": stale.session_id,
         "action_token": stale.action_token,
@@ -426,6 +528,13 @@ def stale_ack_to_dict(stale: StaleAcknowledgement) -> dict[str, Any]:
         "group_id": stale.group.group_id if stale.group else None,
         "origin": asdict(stale.origin) if stale.origin else None,
     }
+    if stale.reminder:
+        details = asdict(stale.reminder)
+        if not in_memory:
+            for field_name in ("title", "message", "label"):
+                details.pop(field_name)
+        record["reminder"] = details
+    return record
 
 
 def _string(item: dict[str, Any], key: str) -> str:
@@ -496,11 +605,18 @@ def _restore_escalation(
 
 
 def restore_acknowledgement(
-    item: dict[str, Any], groups: dict[str, ResponseGroup], cutoff: float
+    item: dict[str, Any],
+    groups: dict[str, ResponseGroup],
+    cutoff: float,
+    *,
+    in_memory: bool = False,
 ) -> AcknowledgementSession | StaleAcknowledgement:
     """Discard damaged or expired sessions before scheduling any work."""
     origin = item.get("origin")
     stale = StaleAcknowledgement(
+        reminder=LateReminder.restore(item["reminder"], in_memory)
+        if isinstance(item.get("reminder"), dict)
+        else None,
         origin=AlertOrigin(
             group_id=_string(origin, "group_id"),
             selection=_string(origin, "selection"),
@@ -607,6 +723,7 @@ def restore_acknowledgement(
         created_at=stale.created_at,
         next_slot=slot,
         extra_reminder=extra,
+        already_expired=extra and data.get("already_expired") is True,
         available_snoozes=set(available),
         snoozed=data.get("snoozed") is True,
         schedule_shift=shift,

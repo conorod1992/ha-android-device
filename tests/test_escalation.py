@@ -1,6 +1,7 @@
 """Check backup selection, group ownership, schedules and recovery."""
 
 import asyncio
+import json
 from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
@@ -10,6 +11,8 @@ import pytest
 from custom_components.android_device_control import notifications
 from custom_components.android_device_control.const import (
     EVENT_NOTIFICATION_ACKNOWLEDGED,
+    EVENT_NOTIFICATION_EXPIRED,
+    EVENT_NOTIFICATION_SNOOZED,
 )
 from custom_components.android_device_control.device import AndroidTarget
 from custom_components.android_device_control.notifications import NotificationManager
@@ -425,4 +428,61 @@ async def test_stop_during_repeat_save_prevents_push_and_speech(monkeypatch):
         ]
     finally:
         release.set()
+        await manager.async_shutdown()
+
+
+@pytest.mark.parametrize("restart", ["never", "before", "after"])
+async def test_one_reminder_from_retained_snooze(monkeypatch, restart):
+    hass, recorder, store = FakeHass(), Recorder(), FakeStore()
+    manager = NotificationManager(hass, recorder.send, store)
+    try:
+        session = await manager.async_start_acknowledgement(
+            PHONE,
+            ack_options(
+                snooze_duration=120,
+                repeat_interval=60,
+                max_attempts=2,
+                escalation_speech=True,
+            ),
+        )
+        event = SimpleNamespace(data=recorder.calls[0][1]["data"]["actions"][1])
+        start = session.created_at
+        await advance(manager, monkeypatch, start + 61)
+        await advance(manager, monkeypatch, start + 121)
+        assert not manager.acknowledgements
+        assert "Check the door" not in json.dumps(store.data)
+        if restart == "before":
+            await manager.async_shutdown()
+            manager = NotificationManager(hass, recorder.send, store)
+            await manager._async_ensure_loaded()
+        await manager._async_handle_action(
+            SimpleNamespace(data={**event.data, "webhook_id": "wrong"})
+        )
+        assert not manager.acknowledgements
+        await asyncio.gather(
+            manager._async_handle_action(event), manager._async_handle_action(event)
+        )
+        assert manager.acknowledgements[session.key].snoozed
+        assert "Check the door" not in json.dumps(store.data)
+        if restart == "after":
+            await manager.async_shutdown()
+            manager = NotificationManager(hass, recorder.send, store)
+            await manager._async_ensure_loaded()
+        await advance(manager, monkeypatch, start + 242)
+        assert recorder.calls[-1][1]["message"] == (
+            "Check the door"
+            if restart == "never"
+            else "A snoozed alert needs attention."
+        )
+        assert len(recorder.calls[-1][1]["data"]["actions"]) == 1
+        await advance(manager, monkeypatch, start + 305)
+        await manager._async_handle_action(event)
+        assert not manager.acknowledgements
+        assert [e for e, _ in hass.bus.fired] == [
+            EVENT_NOTIFICATION_EXPIRED,
+            EVENT_NOTIFICATION_SNOOZED,
+        ]
+        await manager._async_handle_action(answer(session))
+        assert hass.bus.fired[-1][0] == EVENT_NOTIFICATION_ACKNOWLEDGED
+    finally:
         await manager.async_shutdown()
