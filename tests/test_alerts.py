@@ -11,6 +11,7 @@ from custom_components.android_device_control import notifications
 from custom_components.android_device_control.const import (
     EVENT_NOTIFICATION_ACKNOWLEDGED,
     EVENT_NOTIFICATION_EXPIRED,
+    EVENT_NOTIFICATION_SNOOZED,
 )
 from custom_components.android_device_control.notifications import NotificationManager
 from custom_components.android_device_control.sessions import ResponseGroup
@@ -23,6 +24,13 @@ from .test_notifications import (
     instant_timeout,
 )
 from .test_session_lifecycle import PHONE, TABLET
+
+
+def test_diagnostics_before_initial_store_load():
+    manager = NotificationManager(FakeHass(), Recorder().send, FakeStore())
+    report = manager.diagnostics()
+    assert report["store_loaded"] is False
+    assert report["last_save_failed"] is False
 
 
 def answer(session):
@@ -253,3 +261,236 @@ async def test_saved_command_text_is_interrupted_without_replay():
         assert [body["message"] for _, body in recorder.calls] == ["clear_notification"]
     finally:
         await restored.async_shutdown()
+
+
+@pytest.mark.parametrize("confirm", [False, True])
+async def test_unreadable_store_preserves_urgent_display_and_old_owner(confirm):
+    class BrokenStore(FakeStore):
+        async def async_load(self):
+            raise OSError("Temporary read failure")
+
+    store, recorder = BrokenStore({"keep": True}), Recorder()
+    manager = NotificationManager(FakeHass(), recorder.send, store)
+    body = {"message": "Leak", "data": {"tag": "door", "confirmation": confirm}}
+    try:
+        result = await manager.async_deliver_display(PHONE, body, urgent=True)
+        assert not result["session_tracking"]
+        assert result["tag"] != "door"
+        assert recorder.calls == [
+            (PHONE, {"message": "Leak", "data": {"tag": result["tag"]}})
+        ]
+        assert body["data"]["tag"] == "door"
+        with pytest.raises(HomeAssistantError, match="Cannot read"):
+            await manager.async_deliver_display(PHONE, body, urgent=False)
+        assert store.data == {"keep": True}
+        assert len(recorder.calls) == 1
+    finally:
+        await manager.async_shutdown()
+
+
+@pytest.mark.parametrize("restart", [False, True])
+async def test_snooze_defers_one_attempt_and_survives_reload(monkeypatch, restart):
+    hass, store, recorder = FakeHass(), FakeStore(), Recorder()
+    manager = NotificationManager(hass, recorder.send, store)
+    try:
+        session = await manager.async_start_acknowledgement(
+            PHONE,
+            ack_options(
+                max_attempts=2,
+                repeat_interval=60,
+                snooze_duration=600,
+                resume_after_restart=True,
+            ),
+        )
+        actions = recorder.calls[0][1]["data"]["actions"]
+        assert [action["title"] for action in actions] == [
+            "Got it",
+            "Remind me in 10 min",
+        ]
+        snooze = actions[1]["action"]
+        now = session.created_at + 5
+        monkeypatch.setattr(notifications.time, "time", lambda: now)
+        await manager._async_handle_action(
+            SimpleNamespace(data={"action": snooze, "webhook_id": "wrong"})
+        )
+        assert not session.snoozed
+        event = SimpleNamespace(data={"action": snooze, "webhook_id": PHONE.webhook_id})
+        await asyncio.gather(
+            manager._async_handle_action(event), manager._async_handle_action(event)
+        )
+        assert [name for name, _ in hass.bus.fired] == [EVENT_NOTIFICATION_SNOOZED]
+        assert session.snoozed
+        assert session.next_due == pytest.approx(now + 600, abs=0.01, rel=0)
+        assert session.attempts_sent == 1
+        assert recorder.calls[-1][1]["message"] == "clear_notification"
+        assert 0 < recorder.calls[-1][1]["data"]["ttl"] < 600_000
+        if restart:
+            await manager.async_shutdown()
+            manager = NotificationManager(hass, recorder.send, store)
+            await manager._async_ensure_loaded()
+            session = manager.acknowledgements[session.key]
+            assert session.snoozed
+            await manager._async_handle_action(event)
+        assert len(recorder.calls) == 2
+        now += 601
+        session.rescheduled.set()
+        for _ in range(10):
+            await asyncio.sleep(0)
+            if session.attempts_sent == 2:
+                break
+        assert not session.snoozed
+        assert session.attempts_sent == 2
+        assert recorder.calls[-1][1]["data"]["actions"] == actions[:1]
+        await manager._async_handle_action(event)
+        assert not session.snoozed
+        await manager._async_handle_action(answer(session))
+        assert [name for name, _ in hass.bus.fired] == [
+            EVENT_NOTIFICATION_SNOOZED,
+            EVENT_NOTIFICATION_ACKNOWLEDGED,
+        ]
+    finally:
+        await manager.async_shutdown()
+
+
+async def test_snooze_is_local_and_acknowledgement_still_wins():
+    hass, recorder = FakeHass(), Recorder()
+    manager = NotificationManager(hass, recorder.send)
+    opts = ack_options(group=ResponseGroup(), snooze_duration=300, snooze_label="Later")
+    try:
+        primary = await manager.async_start_acknowledgement(PHONE, opts)
+        sibling = await manager.async_start_acknowledgement(TABLET, opts)
+        later = recorder.calls[0][1]["data"]["actions"][1]
+        assert later["title"] == "Later"
+        await manager._async_handle_action(SimpleNamespace(data=later))
+        assert primary.snoozed
+        assert not sibling.snoozed
+        assert not opts.group.winner
+        await manager._async_handle_action(answer(sibling))
+        assert not manager.acknowledgements
+        assert opts.group.winner == sibling.session_id
+    finally:
+        await manager.async_shutdown()
+
+
+async def test_last_reminder_before_token_expiry_survives_reload(monkeypatch):
+    hass, recorder, store = FakeHass(), Recorder(), FakeStore()
+    manager = NotificationManager(hass, recorder.send, store)
+    try:
+        session = await manager.async_start_acknowledgement(
+            PHONE,
+            ack_options(
+                max_attempts=20,
+                repeat_interval=3600,
+                snooze_duration=3600,
+                resume_after_restart=True,
+            ),
+        )
+        now = session.created_at
+        monkeypatch.setattr(notifications.time, "time", lambda: now)
+        for _ in range(12):
+            now += 3599
+            await manager._async_handle_action(
+                SimpleNamespace(
+                    data={"action": session.snooze_action(session.next_slot)}
+                )
+            )
+            now += 3600
+            session.rescheduled.set()
+            for _ in range(10):
+                await asyncio.sleep(0)
+                if not session.snoozed:
+                    break
+            assert not session.snoozed
+        assert session.next_due > session.expires_at
+        assert session.expires_at == now + 12
+        assert recorder.calls[-1][1]["data"]["ttl"] == 12_000
+        await manager.async_shutdown()
+        manager = NotificationManager(hass, recorder.send, store)
+        await manager._async_ensure_loaded()
+        assert manager.acknowledgements[session.key].expires_at == now + 12
+        await manager._async_handle_action(answer(session))
+        assert hass.bus.fired[-1][0] == EVENT_NOTIFICATION_ACKNOWLEDGED
+    finally:
+        await manager.async_shutdown()
+
+
+@pytest.mark.parametrize(
+    ("window", "clear", "last_ttl"),
+    [(3600, False, 3_600_000), (3600, True, 50_000), (86400, False, 86_330_000)],
+)
+async def test_custom_queue_window_survives_reload_and_respects_button_lifetime(
+    monkeypatch, window, clear, last_ttl
+):
+    hass, recorder, store = FakeHass(), Recorder(), FakeStore()
+    manager = NotificationManager(hass, recorder.send, store)
+    now = notifications.time.time()
+    monkeypatch.setattr(notifications.time, "time", lambda: now)
+    try:
+        await manager.async_start_acknowledgement(
+            PHONE,
+            ack_options(
+                max_attempts=2,
+                repeat_interval=60,
+                expires_after=window,
+                clear_on_expiry=clear,
+                resume_after_restart=True,
+            ),
+        )
+        assert recorder.calls[-1][1]["data"]["ttl"] == 60_000
+        await manager.async_shutdown()
+        now += 70
+        manager = NotificationManager(hass, recorder.send, store)
+        await manager._async_ensure_loaded()
+        for _ in range(10):
+            await asyncio.sleep(0)
+            if len(recorder.calls) == 2:
+                break
+        assert recorder.calls[-1][1]["data"]["ttl"] == last_ttl
+    finally:
+        await manager.async_shutdown()
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("final", [False, True])
+async def test_older_snooze_survives_missed_push_and_default_restart(
+    monkeypatch, restart, final
+):
+    hass, recorder, store = FakeHass(), Recorder(), FakeStore()
+    manager = NotificationManager(hass, recorder.send, store)
+    try:
+        session = await manager.async_start_acknowledgement(
+            PHONE,
+            ack_options(
+                snooze_duration=120, repeat_interval=60, max_attempts=2 if final else 3
+            ),
+        )
+        event = SimpleNamespace(data=recorder.calls[0][1]["data"]["actions"][1])
+        now = session.created_at + 61
+        monkeypatch.setattr(notifications.time, "time", lambda: now)
+        session.rescheduled.set()
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert session.attempts_sent == 2
+        await manager._async_handle_action(event)
+        assert session.snoozed
+        assert "Check the door" not in json.dumps(store.data)
+        if restart:
+            await manager.async_shutdown()
+            now += 300
+            manager = NotificationManager(hass, recorder.send, store)
+            await manager._async_ensure_loaded()
+            session = manager.acknowledgements[session.key]
+        else:
+            now += 121
+            session.rescheduled.set()
+        for _ in range(12):
+            await asyncio.sleep(0)
+        assert session.attempts_sent == 3
+        assert recorder.calls[-1][1]["message"] == (
+            "A snoozed alert needs attention." if restart else "Check the door"
+        )
+        await manager._async_handle_action(event)
+        assert not session.snoozed
+        assert len(recorder.calls) == 4
+    finally:
+        await manager.async_shutdown()

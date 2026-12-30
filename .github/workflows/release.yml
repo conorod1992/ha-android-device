@@ -139,7 +139,13 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
           RELEASE_SHA: ${{ steps.release_commit.outputs.sha }}
         run: |
+          notes="Before updating, [review breaking changes and upgrade guidance]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/v$VERSION/docs/UPGRADING.md)."
+          if [[ "$VERSION" == "3.1.0" ]]; then
+            warning='**Breaking change for v3.0 users** — Update `stop_notify_until_acknowledged` before upgrading. Supply recipients with a `tag`, or use `group_id` or `session_id` alone. A stop with recipients alone now raises an error.'
+            notes="$warning"$'\n\n'"$notes"
+          fi
           gh release create "v$VERSION" \
             --target "$RELEASE_SHA" \
             --title "v$VERSION" \
+            --notes "$notes" \
             --generate-notes

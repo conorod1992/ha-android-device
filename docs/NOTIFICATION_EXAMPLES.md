@@ -15,6 +15,8 @@ sequence:
       home_only: true
       title: Collection
       message: When should I collect the parcel?
+      channel: Parcel questions
+      importance: high
       answer_type: choice
       choices:
         - id: today
@@ -31,6 +33,9 @@ sequence:
           {{ answer.device_id }} chose {{ answer.action_id }}.
         {% elif answer.status == 'timeout' %}
           No answer within two minutes.
+          {{ 'Companion confirmed delivery.' if answer.received else 'No receipt arrived.' }}
+        {% elif answer.status == 'no_recipients' %}
+          Nobody is home.
         {% else %}
           The question was cancelled.
         {% endif %}
@@ -120,6 +125,37 @@ response_variable: prompt_result
 The same receiver gets `action_id: reply` and `response_text`. By default the notification closes after one reply. Add `allow_multiple_replies: true` to receive successive replies until the tag is cleared, replaced or the session expires. Duplicate text is treated as a new submission. Regular prompt mappings survive a restart and expire after 24 hours.
 
 ## Escalate to another person
+
+To share the same alert, choose backup people or phones directly on the action. In this example the primary phone gets two attempts. If nobody acknowledges, the backup joins at minute 10 for the remaining two attempts. An acknowledgement from either phone ends both schedules. Snooze only changes the next reminder on the phone that was tapped. With several primary phones, the first one to reach the threshold starts the backup once.
+
+```yaml
+action: android_device_control.notify_until_acknowledged
+data:
+  device_id: YOUR_DEVICE_ID
+  title: Freezer door
+  message: Please check the freezer door.
+  repeat_interval: "00:05:00"
+  max_attempts: 4
+  expires_after: "01:00:00"
+  snooze_duration: "00:10:00"
+  backup_person: person.alex
+  backup_after: 2
+  escalation_channel: Freezer alarm
+  resume_after_restart: true
+response_variable: freezer_alert
+```
+
+In this example each queued push expires by the next repeat. The final notification can wait up to one hour in cloud push if the device is offline. The alert still expires on schedule. A retained button works for up to 24 hours from the first send.
+
+The integration selects backup registrations at the start. The primary `home_only` filter does not restrict backups. When no primary qualifies or every primary dispatch fails, backups start immediately and retry failed sends within the schedule. Review the selected people before sharing private messages. Use `backup_device_id` for specific phones, or combine it with `backup_person`. Duplicate targets are skipped. The response includes `backup_device_ids` when backups are selected. Check `backup_errors` for any unavailable recipients. A missing backup leaves the primary running. Later dispatch failures are logged.
+
+A new incident using the same explicit tag and original recipient selection can replace a retained backup. An immediate fallback can also replace a backup still ringing for that selection. Unrelated alerts and questions retain ownership. If a primary send fails, check `freezer_alert.devices` for `dispatched: false` and `retry_scheduled: true`. The failed phone gets another chance on the next scheduled attempt, even if a different primary received the first send. A partial failure does not bring the backup forward. In this example, one acknowledgement ends retries on all phones. Use a unique tag for independent incidents.
+
+After a successful primary dispatch, the default is to add backups on the last attempt. A custom threshold must leave at least one attempt. Speech remains limited to the primary phones. With resumption enabled, Home Assistant stores the alert content, timing and backup registrations to resume after a restart. To cancel the entire alert in a later step of the same script, pass `group_id: "{{ freezer_alert.group_id }}"` to `stop_notify_until_acknowledged`.
+
+### Send a separate message on expiry
+
+Use this approach when a backup should get different text after the full schedule. Avoid enabling both methods for the same alert unless you intend to send both messages.
 
 This example uses one primary device. After the first attempt, the phone gets one final repeat on the chosen escalation channel. After one more interval without a response, the automation below sends a separate urgent message to a backup person. Android controls how the channel sounds.
 

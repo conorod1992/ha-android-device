@@ -9,7 +9,9 @@ import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import Context, HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.script import Script
 from homeassistant.helpers.storage import Store
 
 from custom_components.android_device_control import (
@@ -366,7 +368,7 @@ async def test_script_waiter_catches_response_inside_send(
         if "actions" not in data:
             return
         assert data["timeout"] == 10
-        assert data["ttl"] == 1
+        assert 8000 < data["ttl"] <= 10000
         assert data["priority"] == "high"
         answer = {
             "action": data["actions"][0]["action"],
@@ -776,3 +778,274 @@ async def test_plain_text_does_not_dispatch_commands(server, service, message):
     manager = hass.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
     assert not manager.acknowledgements
     assert not manager.prompts
+
+
+@pytest.mark.parametrize(
+    ("confirm", "fail"), [(True, False), (False, False), (True, True)]
+)
+async def test_question_timeout_reports_only_its_own_receipts(
+    server, tmp_path, monkeypatch, confirm, fail
+):
+    hass, calls = server
+    tablet = AndroidTarget("tablet", "Tablet", "webhook-tablet", "mobile_app_tablet")
+    register_routes(hass, tablet)
+    monkeypatch.setattr(
+        services_module, "resolve_android_targets", lambda *_: [PHONE, tablet]
+    )
+    await async_setup_entry(hass, entry())
+    manager = hass.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
+    await manager._async_ensure_loaded()
+
+    async def echo(call):
+        if call.data["message"] == "clear_notification":
+            return
+        calls.append(call)
+        data = call.data["data"]
+        if fail and call.service == tablet.notify_service:
+            raise OSError("offline")
+        if not confirm:
+            return
+        hass.bus.async_fire(
+            EVENT_MOBILE_APP_NOTIFICATION_RECEIVED,
+            {"titleLocKey": data["titleLocKey"], "webhook_id": PHONE.webhook_id},
+        )
+        await asyncio.sleep(0)
+
+    for target in (PHONE, tablet):
+        hass.services.async_register("notify", target.notify_service, echo)
+    result = await hass.services.async_call(
+        DOMAIN,
+        "ask_and_wait",
+        {
+            "device_id": ["phone", "tablet"],
+            "title": "Choose",
+            "message": "Ready?",
+            "timeout": 0.3,
+            "channel": "Parcel",
+            "importance": "low",
+            "color": "#00ff00",
+            **({} if confirm else {"confirm_delivery": False}),
+        },
+        blocking=True,
+        return_response=True,
+    )
+    await asyncio.gather(*manager._requests, return_exceptions=True)
+    assert result["status"] == "timeout"
+    assert result["received"] is (True if confirm else None)
+    first, second = result["devices"]
+    assert first["received"] is (True if confirm else None)
+    assert first["dispatched"]
+    assert second["dispatched"] is not fail
+    if fail:
+        assert "offline" in second["error"]
+    assert second["received"] is (False if confirm and not fail else None)
+    assert second["latency_ms"] is None
+    if confirm:
+        assert first["latency_ms"] >= 0
+    assert not manager.confirmations
+    saved = (tmp_path / ".storage" / STORE_KEY).read_text(encoding="utf-8")
+    assert len(calls) == 2
+    for call in calls:
+        data = call.data["data"]
+        assert data["channel"] == "Parcel"
+        assert data["importance"] == "low"
+        assert data["color"] == "#00ff00"
+        assert data.get("confirmation", False) is confirm
+        if confirm:
+            assert data["titleLocKey"].removeprefix("adc:") not in saved
+
+
+async def test_media_package_resolves_per_phone_without_guessing(
+    server, monkeypatch, caplog
+):
+    hass, calls = server
+    await async_setup_entry(hass, entry())
+    targets = {
+        key: AndroidTarget(key, key, "hook-" + key, "mobile_app_" + key)
+        for key in (
+            "first",
+            "second",
+            "ambiguous",
+            "mismatch",
+            "disabled",
+            "broken",
+            "stale",
+        )
+    }
+    monkeypatch.setattr(
+        services_module,
+        "resolve_android_targets",
+        lambda _hass, ids: [targets[i] for i in ids],
+    )
+    register_routes(hass, *targets.values())
+    ids = {f"hook-{key}_media_session": f"sensor.renamed_{key}" for key in targets}
+    entries = {
+        entity: SimpleNamespace(
+            device_id="other" if key == "mismatch" else key, disabled=key == "disabled"
+        )
+        for key, entity in zip(targets, ids.values(), strict=True)
+    }
+    registry = SimpleNamespace(
+        async_get_entity_id=lambda domain, platform, unique_id: ids.get(unique_id),
+        async_get=entries.get,
+    )
+    monkeypatch.setattr(audio.er, "async_get", lambda _hass: registry)
+
+    async def record(call):
+        calls.append(call)
+
+    for target in targets.values():
+        hass.services.async_register("notify", target.notify_service, record)
+        hass.states.async_set(
+            f"sensor.renamed_{target.device_id}",
+            "Playing",
+            {"playback_state_com.example.video": "Playing"},
+        )
+    hass.states.async_set(
+        "sensor.renamed_first",
+        "Playing",
+        {
+            "playback_state_com.player.one": "Playing",
+            "playback_state_com.other": "Paused",
+        },
+    )
+    hass.states.async_set(
+        "sensor.renamed_second", "Paused", {"playback_state_com.music.two": "Paused"}
+    )
+    hass.states.async_set(
+        "sensor.renamed_ambiguous",
+        "Playing",
+        {"playback_state_com.a": "Playing", "playback_state_com.b": "Playing"},
+    )
+    hass.states.async_set(
+        "sensor.renamed_broken", "Playing", {"playback_state_invalid!": "Playing"}
+    )
+    hass.states.async_set(
+        "sensor.renamed_stale", "unavailable", {"playback_state_com.stale": "Playing"}
+    )
+    await hass.services.async_call(
+        DOMAIN,
+        "media_control",
+        {"device_id": list(targets), "media_command": "play_pause"},
+        blocking=True,
+    )
+    assert [call.data["data"]["media_package_name"] for call in calls] == [
+        "com.player.one",
+        "com.music.two",
+    ]
+    assert all(call.data["data"]["ttl"] == 1 for call in calls)
+    assert "ambiguous" in caplog.text
+    with pytest.raises(ServiceValidationError) as raised:
+        await hass.services.async_call(
+            DOMAIN,
+            "media_control",
+            {"device_id": "ambiguous", "media_command": "pause"},
+            blocking=True,
+        )
+    assert raised.value.translation_key == "media_session_unavailable"
+    await hass.services.async_call(
+        DOMAIN,
+        "media_control",
+        {
+            "device_id": "ambiguous",
+            "media_command": "pause",
+            "app": "com.spotify.music",
+        },
+        blocking=True,
+    )
+    assert calls[-1].data["data"]["media_package_name"] == "com.spotify.music"
+
+
+@pytest.mark.parametrize("prior", [None, "other", "flight"])
+async def test_reload_preserves_inflight_alert_owner(server, prior):
+    hass, calls = server
+    config = entry()
+    await async_setup_entry(hass, config)
+    manager = hass.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
+
+    async def send(tag):
+        await hass.services.async_call(
+            DOMAIN,
+            "notify_until_acknowledged",
+            {"device_id": "phone", "tag": tag, "title": "Test", "message": "Water"},
+            blocking=True,
+        )
+
+    if prior:
+        await send(prior)
+    entered, release, closing = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    manager._unsubscribers.append(closing.set)
+
+    async def hold(call):
+        calls.append(call)
+        entered.set()
+        await release.wait()
+
+    hass.services.async_register("notify", PHONE.notify_service, hold)
+    task = asyncio.create_task(send("flight"))
+    async with asyncio.timeout(4):
+        await entered.wait()
+        token = calls[-1].data["data"]["actions"][0]["action"]
+        unloading = asyncio.create_task(async_unload_entry(hass, config))
+        await closing.wait()
+        release.set()
+        with pytest.raises(HomeAssistantError):
+            await task
+        assert await unloading
+    await async_setup_entry(hass, config)
+    new = hass.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
+    await new._async_ensure_loaded()
+    events = []
+    unsub = hass.bus.async_listen(EVENT_NOTIFICATION_ACKNOWLEDGED, events.append)
+    for _ in range(2):
+        await new._async_handle_action(SimpleNamespace(data={"action": token}))
+    await hass.async_block_till_done()
+    unsub()
+    assert [event.data["tag"] for event in events] == ["flight"]
+    assert {s.options.tag for s in new.acknowledgements.values()} == (
+        {"other"} if prior == "other" else set()
+    )
+
+
+async def test_restart_script_preserves_first_delivered_button(server):
+    hass, calls = server
+    await async_setup_entry(hass, entry())
+    manager = hass.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold_first(call):
+        calls.append(call)
+        if len(calls) == 1:
+            entered.set()
+            await release.wait()
+
+    hass.services.async_register("notify", PHONE.notify_service, hold_first)
+    action = {
+        "action": f"{DOMAIN}.notify_until_acknowledged",
+        "data": {"device_id": "phone", "title": "Test", "message": "Water"},
+    }
+    script = Script(
+        hass, cv.SCRIPT_SCHEMA([action]), "Alert", DOMAIN, script_mode="restart"
+    )
+    async with asyncio.timeout(5):
+        first = asyncio.create_task(script.async_run({}, Context()))
+        try:
+            await entered.wait()
+            await script.async_run({}, Context())
+        finally:
+            release.set()
+        (outcome,) = await asyncio.gather(first, return_exceptions=True)
+        assert not isinstance(outcome, Exception)
+    assert len(calls) == 2
+    fired = []
+    remove = hass.bus.async_listen(EVENT_NOTIFICATION_ACKNOWLEDGED, fired.append)
+    for call in calls[:2]:
+        token = call.data["data"]["actions"][0]["action"]
+        await manager._async_handle_action(SimpleNamespace(data={"action": token}))
+    await hass.async_block_till_done()
+    remove()
+    assert [event.data["tag"] for event in fired] == [
+        c.data["data"]["tag"] for c in calls[:2]
+    ]
+    assert not manager._pending_acknowledgements

@@ -1,7 +1,7 @@
 blueprint:
   name: Escalate an unanswered Android alert
   description: >-
-    Requires Android Device Control 3. Choose one primary device and its alert tag.
+    Requires Android Device Control 3.1. Choose one primary device and its alert tag.
     When that device stops repeating without an acknowledgement, send a separate
     urgent notification to the backup person. This includes interruptions after
     a restart if the original alert did not opt into resumption.
@@ -36,6 +36,13 @@ blueprint:
       selector:
         text:
           multiline: true
+    expires_after:
+      name: Offline delivery window
+      description: Choose how long cloud push can retain the backup alert while the phone is offline. Requires Android Device Control 3.1 or later.
+      default: {hours: 1}
+      selector:
+        duration:
+          enable_day: true
     channel:
       name: Backup notification channel
       default: Urgent
@@ -55,3 +62,4 @@ actions:
       title: !input title
       message: !input message
       channel: !input channel
+      expires_after: !input expires_after

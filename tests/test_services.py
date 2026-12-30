@@ -64,6 +64,9 @@ class FakeBus:
         self.listeners.append(item)
         return lambda: self.listeners.remove(item) if item in self.listeners else None
 
+    def async_fire(self, event_type, data, *, context=None):
+        self.last_event = (event_type, data)
+
     def async_listen_once(self, event_type, listener):
         return self.async_listen(event_type, listener)
 
@@ -125,7 +128,7 @@ async def test_normal_and_urgent_notification_services_return_dispatch_status(
     assert hass.services.calls[-1][2]["data"] == {
         "channel": "Urgent",
         "importance": "high",
-        "ttl": 1,
+        "ttl": 3_600_000,
         "priority": "high",
     }
 
@@ -544,7 +547,10 @@ async def test_dedicated_ble_actions_match_generic_command(
         (
             "clear_notification",
             {"tag": "alarm"},
-            {"message": "clear_notification", "data": {"tag": "alarm"}},
+            {
+                "message": "clear_notification",
+                "data": {"tag": "alarm", "priority": "high", "ttl": 86_400_000},
+            },
         ),
         (
             "remove_notification_channel",
@@ -1201,3 +1207,82 @@ async def test_intentional_commands_and_spoken_text_still_work(hass):
     result = await call_action(hass, "speak", {"message": "clear_notification"})
     assert result["message"] == "TTS"
     assert result["data"]["tts_text"] == "clear_notification"
+
+
+@pytest.mark.parametrize("service", ["notify", "notify_urgent"])
+@pytest.mark.parametrize(
+    ("extra", "ttl"),
+    [
+        ({"expires_after": "00:10:00"}, 600_000),
+        ({"expires_after": {"days": 28}}, 2_419_200_000),
+        ({"data": {"ttl": 42000}}, 42000),
+        ({"data": {"ttl": 0}}, 1),
+    ],
+)
+async def test_offline_delivery_windows(hass, service, extra, ttl):
+    body = await call_action(hass, service, {"message": "Offline", **extra})
+    assert body["data"]["ttl"] == ttl
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"expires_after": 0.1},
+        {"expires_after": {"days": 29}},
+        {"expires_after": 60, "data": {"ttl": 100}},
+        {"data": {"ttl": True}},
+        {"data": {"ttl": -2}},
+        {"data": {"ttl": 2_419_200_001}},
+    ],
+)
+async def test_invalid_offline_delivery(hass, extra):
+    with pytest.raises((vol.Invalid, ServiceValidationError)):
+        await call_action(hass, "notify_urgent", {"message": "Offline", **extra})
+    assert not hass.services.calls
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"snooze_duration": 60, "max_attempts": 1},
+        {"snooze_label": "Later"},
+        {"snooze_duration": 59},
+        {"snooze_duration": 3601},
+    ],
+)
+async def test_reject_snooze_without_a_usable_reminder(hass, extra):
+    with pytest.raises((ServiceValidationError, vol.Invalid)):
+        await call_action(
+            hass, "notify_until_acknowledged", {"message": "M", "title": "T", **extra}
+        )
+    assert not hass.services.calls
+
+
+@pytest.mark.parametrize("window", [0.2, 86401, True])
+async def test_alert_window_cannot_outlive_a_button(hass, window):
+    with pytest.raises(vol.Invalid):
+        await call_action(
+            hass,
+            "notify_until_acknowledged",
+            {"message": "Leak", "title": "Kitchen", "expires_after": window},
+        )
+    assert not hass.services.calls
+
+
+@pytest.mark.parametrize(
+    ("attempts", "window", "ttl"),
+    [(2, "00:00:30", 30_000), (1, {"hours": 3}, 10_800_000)],
+)
+async def test_alert_offline_delivery_window(hass, attempts, window, ttl):
+    body = await call_action(
+        hass,
+        "notify_until_acknowledged",
+        {
+            "message": "Leak",
+            "title": "Kitchen",
+            "max_attempts": attempts,
+            "expires_after": window,
+        },
+    )
+    assert body["data"]["ttl"] == ttl
+    assert body["data"]["priority"] == "high"

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import defaultdict
 from typing import Any
 
@@ -56,6 +58,16 @@ def _people(
     return assignments
 
 
+def recipient_key(data: dict[str, Any]) -> str:
+    """Match the original selection without persisting person or area names."""
+    selection = [
+        sorted(set(data.get(field, ())))
+        for field in ("device_id", "person_entity_id", "area_id")
+    ]
+    signature = json.dumps([*selection, data.get("home_only", False)])
+    return hashlib.sha256(signature.encode()).hexdigest()
+
+
 def notification_recipients(hass: HomeAssistant, data: dict[str, Any]) -> list[str]:
     """Snapshot the union, with an optional presence filter on all recipients."""
     explicit = data.pop("device_id", [])
@@ -75,6 +87,13 @@ def notification_recipients(hass: HomeAssistant, data: dict[str, Any]) -> list[s
         for person in people:
             selected.update(assignments.get(person, set()).intersection(devices))
         if home_only:
+            if (explicit or people or areas) and not selected.intersection(devices):
+                raise vol.Invalid("No Android devices match these recipients")
+            candidates = selected if explicit or people or areas else set(devices)
+            if not any(
+                ids & candidates & devices.keys() for ids in assignments.values()
+            ):
+                raise vol.Invalid("No selected Android phone is linked to a person")
             home = {
                 device_id
                 for person, ids in assignments.items()
@@ -83,7 +102,7 @@ def notification_recipients(hass: HomeAssistant, data: dict[str, Any]) -> list[s
                 if device_id in devices
             }
             selected = selected & home if (explicit or people or areas) else home
-    if not selected:
+    if not selected and not home_only:
         raise vol.Invalid("No Android devices match these recipients")
     return list(
         dict.fromkeys([key for key in explicit if key in selected] + sorted(selected))

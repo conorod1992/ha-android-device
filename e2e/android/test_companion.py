@@ -428,7 +428,32 @@ def test_acknowledgement_replacement_and_stop(environment):
     event = server.event("android_device_control_notification_acknowledged", session)
     assert event["device_id"] == server.device
     eventually(lambda: not visible("E2E replacement"))
-    time.sleep(65)
+    # Use the existing no-repeat observation window to press a real second
+    # action and see its reminder. Avoid a second minute-long CI wait.
+    deadline = time.monotonic() + 65
+    result = server.call(
+        "notify_until_acknowledged",
+        title="E2E reminder",
+        message="Check again",
+        acknowledgement_label="E2E OK",
+        snooze_duration=60,
+        snooze_label="E2E Later",
+        repeat_interval=300,
+        max_attempts=2,
+    )
+    reminder = result["response"]["devices"][0]["session_id"]
+    assert result["response"]["tag"] != "e2e-ack"
+    eventually(lambda: visible("E2E reminder"))
+    click_action(phone, "E2E reminder", "E2E Later")
+    snoozed = server.event("android_device_control_notification_snoozed", reminder)
+    assert snoozed["attempts"] == 1
+    eventually(lambda: not visible("E2E reminder"))
+    eventually(lambda: visible("E2E reminder"), timeout=100)
+    click_action(phone, "E2E reminder", "E2E OK")
+    done = server.event("android_device_control_notification_acknowledged", reminder)
+    assert done["attempts"] == 2
+    eventually(lambda: not visible("E2E reminder"))
+    time.sleep(max(0, deadline - time.monotonic()))
     assert not visible("E2E replacement")
 
 

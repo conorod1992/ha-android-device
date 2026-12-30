@@ -530,6 +530,8 @@ notify:
     delivery_options:
       collapsed: true
       fields:
+        expires_after: &offline_delivery
+          selector: {duration: {enable_day: true}}
         channel:
           selector:
             text:
@@ -589,6 +591,7 @@ notify_urgent:
     delivery_options:
       collapsed: true
       fields:
+        expires_after: *offline_delivery
         channel:
           default: Urgent
           selector:
@@ -848,7 +851,6 @@ notify_until_acknowledged:
         text:
           multiline: true
     tag:
-      default: android_device_control_acknowledgement
       selector:
         text:
     first_response_wins: *first_response_field
@@ -860,9 +862,10 @@ notify_until_acknowledged:
       collapsed: true
       fields:
         clear_on_expiry: {default: false, selector: {boolean: {}}}
+        expires_after: *offline_delivery
         resume_after_restart: {default: false, selector: {boolean: {}}}
-        escalation_channel: {selector: {text: {}}}
-        escalation_speech: {default: false, selector: {boolean: {}}}
+        snooze_duration: {selector: {duration: {enable_day: false}}}
+        snooze_label: {selector: {text: {}}}
         channel:
           default: Important
           selector:
@@ -879,13 +882,36 @@ notify_until_acknowledged:
               min: 1
               max: 20
               mode: box
+    escalation:
+      collapsed: true
+      fields:
+        backup_person:
+          selector:
+            entity:
+              domain: person
+              multiple: true
+        backup_device_id: *recipient_device
+        backup_after:
+          selector:
+            number: {min: 1, max: 19, mode: box}
+        escalation_channel: {selector: {text: {}}}
+        escalation_speech: {default: false, selector: {boolean: {}}}
+
+stop_all_alerts:
+  fields: {}
+
+list_active_alerts:
+  fields: {}
 
 stop_notify_until_acknowledged:
   fields:
+    group_id:
+      selector: {text: {}}
+    session_id:
+      selector: {text: {}}
     device_id: *recipient_device
     recipients: *recipient_options
     tag:
-      default: android_device_control_acknowledgement
       selector:
         text:
 
@@ -1275,6 +1301,7 @@ ask_and_wait:
       default: {minutes: 1}
       selector: {duration: {enable_day: false}}
     require_unlock: *require_unlock_field
+    appearance: *notification_appearance
     delivery_options:
       collapsed: true
       fields:
@@ -1283,4 +1310,7 @@ ask_and_wait:
         no_label: {default: "No", selector: {text: {}}}
         reply_label: {default: Reply, selector: {text: {}}}
         show_in_android_auto: *android_auto_field
-        confirm_delivery: *confirm_delivery_field
+        confirm_delivery: {default: true, selector: {boolean: {}}}
+        channel: {selector: {text: {}}}
+        importance: {selector: {select: {options: [min, low, default, high, max]}}}
+        sticky: {default: false, selector: {boolean: {}}}

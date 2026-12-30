@@ -9,12 +9,15 @@ from typing import Any
 import voluptuous as vol
 from homeassistant.core import Event
 
-from .commands import IMMEDIATE_DELIVERY
 from .const import NOTIFICATION_CONFIRMATION_KEY
 
 ACTION_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 MAX_PROMPT_ACTIONS = 3
 MAX_ACTION_TITLE_LENGTH = 80
+# The official relay passes this value directly to Firebase Admin (milliseconds).
+MAX_TTL_MS = 28 * 24 * 60 * 60 * 1000
+URGENT_TTL_MS = 60 * 60 * 1000
+CLEAR_DELIVERY = {"priority": "high", "ttl": 24 * 60 * 60 * 1000}
 
 
 # FCM relay allowlists titleLocKey, which Companion leaves untouched in
@@ -142,8 +145,23 @@ def notification_payload(
     notification_data = presentation_data(data)
     if data.get("confirm_delivery", False):
         notification_data["confirmation"] = True
+    if duration := data.get("expires_after"):
+        if "ttl" in notification_data:
+            raise vol.Invalid("Use either expires_after or data.ttl")
+        notification_data["ttl"] = int(duration.total_seconds() * 1000)
     if urgent:
-        notification_data.update(IMMEDIATE_DELIVERY)
+        notification_data["priority"] = "high"
+        notification_data.setdefault("ttl", URGENT_TTL_MS)
+    if "ttl" in notification_data:
+        ttl = notification_data["ttl"]
+        if (
+            isinstance(ttl, bool)
+            or not isinstance(ttl, int)
+            or not 0 <= ttl <= MAX_TTL_MS
+        ):
+            raise vol.Invalid(
+                "Use an integer data.ttl in milliseconds from 0 to 2419200000"
+            )
     if notification_data:
         result["data"] = notification_data
     return result

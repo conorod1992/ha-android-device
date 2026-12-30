@@ -48,6 +48,10 @@ show_details: true
 
 Only `type` and `devices` are needed. The title defaults to **Find phone**, ringing is the default sound and the flashlight is off by default. Details are shown when available.
 
+## Updating
+
+HACS and manual installations use the same bundled card. After updating, restart Home Assistant and refresh the browser or reopen Companion. The integration advertises a module URL that includes its installed version, so a new version requests the new card. No dashboard resource entry is required. Existing cards keep their settings.
+
 ## Troubleshooting
 
 - If the card is missing, verify that the integration is loaded, refresh the frontend and search **By card**. For a manual installation, copy the complete integration folder including `find-phone-card.js`.

@@ -10,6 +10,8 @@
     "notify_image": {"service": "mdi:image-outline", "sections": {"delivery_options": "mdi:tune", "appearance": "mdi:palette-outline", "recipients": "mdi:account-group"}},
     "notify_live_update": {"service": "mdi:update", "sections": {"delivery_options": "mdi:tune", "appearance": "mdi:palette-outline", "recipients": "mdi:account-group"}},
     "notify_until_acknowledged": {"service": "mdi:bell-badge-outline", "sections": {"repeat_options": "mdi:tune", "recipients": "mdi:account-group"}},
+    "stop_all_alerts": "mdi:bell-off",
+    "list_active_alerts": "mdi:bell-check-outline",
     "stop_notify_until_acknowledged": {"service": "mdi:bell-off-outline", "sections": {"recipients": "mdi:account-group"}},
     "share_text": "mdi:share-variant-outline",
     "share_url": "mdi:link-variant-plus",
@@ -71,7 +73,7 @@
     "turn_screen_on": "mdi:cellphone-screenshot",
     "update_sensors": "mdi:sync",
     "test_phone": {"service": "mdi:timer-check-outline", "sections": {"recipients": "mdi:account-group"}},
-    "ask_and_wait": {"service": "mdi:message-question-outline", "sections": {"delivery_options": "mdi:tune", "recipients": "mdi:account-group"}}
+    "ask_and_wait": {"service": "mdi:message-question-outline", "sections": {"appearance": "mdi:palette-outline", "delivery_options": "mdi:tune", "recipients": "mdi:account-group"}}
   },
   "triggers": {
     "notification_action": {
@@ -83,12 +85,22 @@
     "notification_acknowledged": {
       "trigger": "mdi:bell-check"
     },
+    "notification_snoozed": {
+      "trigger": "mdi:alarm-snooze"
+    },
+    "notification_ended": {"trigger": "mdi:bell-off"},
     "notification_expired": {
       "trigger": "mdi:bell-alert"
     }
   },
   "entity": {
+    "sensor": {
+      "alert_count": {
+        "default": "mdi:bell-badge-outline"
+      }
+    },
     "button": {
+      "stop_all_alerts": {"default": "mdi:bell-off"},
       "find_phone": {
         "default": "mdi:cellphone-sound"
       }

@@ -279,9 +279,12 @@ def navigate_payload(data: dict[str, Any]) -> dict[str, Any]:
 def dial_payload(data: dict[str, Any]) -> dict[str, Any]:
     """Open, but never automatically call, a phone number."""
     number = data["phone_number"].strip()
-    if not number or any(char not in "+0123456789()-. " for char in number):
-        raise vol.Invalid("Enter a valid phone number")
-    return _activity(ACTION_DIAL, uri=f"tel:{quote(number, safe='+')}")
+    if any(char not in "+0123456789()-. *#" for char in number) or not any(
+        char in "0123456789" for char in number
+    ):
+        raise vol.Invalid("Enter a valid phone number or dial code")
+    # Keep the trailing hash inside the dial string, never a URI fragment.
+    return _activity(ACTION_DIAL, uri=f"tel:{quote(number, safe='+*')}")
 
 
 def sms_payload(data: dict[str, Any]) -> dict[str, Any]:

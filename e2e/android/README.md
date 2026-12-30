@@ -25,6 +25,7 @@ The tests check the following behavior.
 - A typed reply returning the text and the one-shot notification closing after the reply.
 - A receipt event originating from Companion and the timed `test_phone` action.
 - Same-tag acknowledgement replacement and a real acknowledgement button stopping repeats.
+- Snoozing a separate alert, verifying that it clears, then acknowledging its scheduled reminder. This shares the no-repeat check's observation window.
 - Find Phone's Stop button clearing its notification and preventing later attempts.
 
 Android's active notification records provide the rendering assertions. Action and

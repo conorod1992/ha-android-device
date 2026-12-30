@@ -1,6 +1,7 @@
 """Regressions for overlapping sends, cleanup, expiry, and unload."""
 
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -381,7 +382,7 @@ async def test_old_acknowledgement_click_cannot_clear_replacement(resources):
     gate.release.set()
     new, _ = await asyncio.wait_for(asyncio.gather(start, action), 2)
     assert calls == ["old", "new"]
-    assert not hass.bus.fired
+    assert [data["reason"] for _, data in hass.bus.fired] == ["replaced"]
     assert manager.acknowledgements[new.key] is new
 
 
@@ -707,4 +708,153 @@ async def test_delayed_alert_stop_preserves_new_question(resources, reload):
     assert hass.bus.fired[-1][1]["session_id"] == question.session_id
     assert not await manager.async_stop_acknowledgement(TABLET, "door")
     assert recorder.calls[-1][0] == TABLET
+    assert recorder.calls[-1][1]["message"] == "clear_notification"
+
+
+@pytest.mark.parametrize("kind", ["prompt", "alert", "resume"])
+async def test_restart_after_push_before_notify_returns(resources, kind):
+    managers, gates = resources
+    gate = Gate()
+    gates.append(gate)
+    hass, store, recorder = FakeHass(), FakeStore(), Recorder()
+
+    async def hold(target, body):
+        await recorder.send(target, body)
+        await gate.pause()
+
+    manager = NotificationManager(hass, hold, store)
+    managers.append(manager)
+    await manager._async_ensure_loaded()
+    start = asyncio.create_task(
+        _question(manager, PHONE, tag="door")
+        if kind == "prompt"
+        else manager.async_start_acknowledgement(
+            PHONE, ack_options(resume_after_restart=kind == "resume")
+        )
+    )
+    await gate.wait()
+    token = recorder.calls[0][1]["data"]["actions"][0]["action"]
+    snapshot = json.dumps(store.data)
+    assert token in snapshot
+    assert ("Check the door" in snapshot) is (kind == "resume")
+    recovered = NotificationManager(
+        hass, recorder.send, FakeStore(json.loads(snapshot))
+    )
+    managers.append(recovered)
+    await recovered._async_ensure_loaded()
+    assert bool(recovered.acknowledgements) is (kind == "resume")
+    assert len(recorder.calls) == 1
+    action = SimpleNamespace(data={"action": token, "webhook_id": PHONE.webhook_id})
+    await recovered._async_handle_action(action)
+    await recovered._async_handle_action(action)
+    gate.release.set()
+    original = await start
+    responses = [data for name, data in hass.bus.fired if not name.endswith("_expired")]
+    assert [data["session_id"] for data in responses] == [original.session_id]
+    assert not recovered.acknowledgements
+    assert not recovered.stale_acknowledgements
+    assert not recovered.prompts
+
+
+async def test_ack_event_and_persisted_retirement_precede_both_clears(resources):
+    managers, gates = resources
+    gate = Gate()
+    gates.append(gate)
+    hass, store, clearing = FakeHass(), FakeStore(), []
+
+    async def slow_clear(target, body):
+        if body["message"] == "clear_notification":
+            assert not store.data["acknowledgements"]
+            assert len(hass.bus.fired) == 1
+            clearing.append(target.device_id)
+            if len(clearing) == 2:
+                gate.entered.set()
+            await asyncio.wait_for(gate.release.wait(), 2)
+
+    manager = NotificationManager(hass, slow_clear, store)
+    managers.append(manager)
+    opts = ack_options(group=ResponseGroup(), resume_after_restart=True)
+    winner = await manager.async_start_acknowledgement(PHONE, opts)
+    await manager.async_start_acknowledgement(TABLET, opts)
+    clicking = asyncio.create_task(
+        manager._async_handle_action(
+            SimpleNamespace(data={"action": winner.action_token})
+        )
+    )
+    await gate.wait()
+    assert sorted(clearing) == ["phone", "tablet"]
+    assert hass.bus.fired[0][1]["session_id"] == winner.session_id
+    gate.release.set()
+    await clicking
+
+
+@pytest.mark.parametrize("kind", ["prompt", "alert"])
+async def test_known_dispatch_failure_rolls_back_persisted_replacement(resources, kind):
+    managers, _ = resources
+    store, hass = FakeStore(), FakeHass()
+    sends = 0
+
+    async def fail_second(_target, _body):
+        nonlocal sends
+        sends += 1
+        if sends == 2:
+            raise OSError("offline")
+
+    manager = NotificationManager(hass, fail_second, store)
+    managers.append(manager)
+    old = await manager.async_start_acknowledgement(
+        PHONE, ack_options(resume_after_restart=True)
+    )
+    replacement = (
+        manager.async_start_acknowledgement(PHONE, ack_options())
+        if kind == "alert"
+        else _question(manager, PHONE, tag="door")
+    )
+    with pytest.raises(OSError, match="offline"):
+        await replacement
+    assert not store.data.get("pending_prompts")
+    assert [record["session_id"] for record in store.data["acknowledgements"]] == [
+        old.session_id
+    ]
+    assert manager.acknowledgements[old.key] is old
+
+
+@pytest.mark.parametrize("existing", [False, True])
+async def test_cancelled_send_keeps_one_usable_owner_across_restart(
+    resources, existing
+):
+    managers, gates = resources
+    store, hass, recorder = FakeStore(), FakeHass(), Recorder()
+    gate = Gate()
+    gates.append(gate)
+
+    async def send(target, body):
+        await recorder.send(target, body)
+        if body["message"] == "new":
+            await gate.pause()
+
+    manager = NotificationManager(hass, send, store)
+    managers.append(manager)
+    if existing:
+        await manager.async_start_acknowledgement(PHONE, ack_options(message="old"))
+    task = asyncio.create_task(
+        manager.async_start_acknowledgement(
+            PHONE, ack_options(message="new", resume_after_restart=True)
+        )
+    )
+    await gate.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not manager._pending_acknowledgements
+    assert len(store.data["acknowledgements"]) == 1
+    assert "new" not in json.dumps(store.data)
+    await manager.async_shutdown()
+    restored = NotificationManager(hass, recorder.send, store)
+    managers.append(restored)
+    await restored._async_ensure_loaded()
+    assert not restored.acknowledgements
+    token = recorder.calls[0][1]["data"]["actions"][0]["action"]
+    await restored._async_handle_action(SimpleNamespace(data={"action": token}))
+    assert not restored.stale_acknowledgements
     assert recorder.calls[-1][1]["message"] == "clear_notification"

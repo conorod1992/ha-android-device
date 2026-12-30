@@ -18,7 +18,7 @@ The original command inventory was reviewed on 2026-10-31. The v3 changes also a
 | `command_flashlight` | Implemented | `set_flashlight` |
 | `command_high_accuracy_mode` | Implemented | `set_high_accuracy_mode`, `set_high_accuracy_interval` |
 | `command_launch_app` | Implemented | `launch_app` |
-| `command_media` | Implemented | `media_control`; all eight documented media operations |
+| `command_media` | Implemented | `media_control` sends the required package explicitly or resolves a unique playing or paused app from the Companion Media session sensor |
 | `command_ringer_mode` | Implemented | `set_ringer_mode` |
 | `command_screen_brightness_level` | Implemented | `set_screen_brightness`; friendly 0–100% converted to raw 0–255, with legacy raw YAML retained |
 | `command_screen_off_timeout` | Implemented | `set_screen_timeout` |
@@ -50,7 +50,7 @@ contracts instead of raw fields.
 | `share_url` | `ACTION_SEND` + `text/plain` | Validated HTTP(S) URL with optional accompanying text and subject |
 | `show_map` | `geo:` / Waze URL | Generic Android, optional Google Maps targeting, Waze web fallback |
 | `navigate_to` | `geo:` / Google Maps URLs / Waze Deep Links | Generic handling cannot guarantee turn-by-turn; provider modes are validated |
-| `dial_number` | `ACTION_DIAL` | UI only; no direct-call action or CALL_PHONE requirement |
+| `dial_number` | `ACTION_DIAL` | UI only. Dial codes can contain `*` and `#`. The latter is escaped as `%23`. |
 | `compose_sms` | `ACTION_SENDTO` + `smsto:` | Composition UI only |
 | `compose_email` | `ACTION_SENDTO` + `mailto:` | Email-capable handlers; composition UI only |
 | `create_calendar_event` | `ACTION_INSERT` + Calendar URI/extras | Opens editor; naive datetimes use Home Assistant's timezone |
@@ -95,7 +95,22 @@ The integration verifies the current Mobile App device and webhook before sendin
 
 Identifiable Wear OS devices can receive simple notifications, clear tags, speak or stop speech, request sensor updates and use supported BLE commands. The [watch handler](https://github.com/home-assistant/android/blob/2026.10.1/wear/src/main/kotlin/io/homeassistant/companion/android/notifications/MessagingManager.kt) handles fewer fields than the phone app. There is no universal device capability flag. The integration uses model and build metadata to reject unsupported command and question paths when it recognizes a watch.
 
-Interactive commands request high priority. Background sensor, BLE and connection commands keep normal delivery unless explicitly configured. Find Phone, speech, urgent alerts, managed repeats, transient questions, diagnostics and automatic clears request immediate delivery. While the relay drops numeric `ttl: 0`, the integration uses `ttl: 1`. [Firebase Admin uses milliseconds](https://firebase.google.com/docs/reference/admin/node/firebase-admin.messaging.androidconfig#androidconfigttl) and [FCM rounds down to seconds](https://firebase.google.com/docs/reference/fcm/rest/v1/projects.messages#AndroidConfig). This is a relay workaround. It requests delivery without offline queuing. Android, connectivity and server policy can still delay or discard a request.
+Interactive commands request high priority. Background sensor, BLE and connection commands keep normal delivery unless explicitly configured.
+
+| Operation | Requested cloud retention while offline |
+| --- | --- |
+| Ordinary notification | Provider default unless you set `expires_after` or `data.ttl` |
+| Urgent notification, including the backup blueprint | One hour by default. Override with `expires_after` or `data.ttl` |
+| Managed alert | Until the next attempt or scheduled clear. A retained final push defaults to an hour. Use `expires_after` to limit each push or extend the retained last push up to the button lifetime |
+| Notification and question clears | Up to 24 hours |
+| `ask_and_wait` | Remaining wait at dispatch, up to one hour |
+| Find Phone and its cleanup, speech and phone tests | Immediate only |
+
+`expires_after` takes a Home Assistant duration in seconds, clock format or a duration mapping. On `notify` and `notify_urgent`, use **one** of this option and raw `data.ttl` (integer milliseconds, 0 to 2419200000). Offline delivery depends on the push provider. Local push does not provide an offline queue. [FCM does not guarantee delivery order](https://firebase.google.com/docs/cloud-messaging/customize-messages/collapsible-message-types). A clear or earlier send can arrive after a later push. Prefer distinct tags for unrelated messages and avoid rapid reuse of a cleared tag.
+
+If Home Assistant cannot read the session store, a one-off urgent notification still goes out. Its response reports `session_tracking: false` and the actual tag. It uses a separate tag to protect existing sessions and skips receipt tracking. The integration retries reading the original file and leaves it untouched until it can be read.
+
+While the relay drops numeric `ttl: 0`, the integration uses `ttl: 1`. [Firebase Admin uses milliseconds](https://firebase.google.com/docs/reference/admin/node/firebase-admin.messaging.androidconfig#androidconfigttl) and [FCM rounds down to seconds](https://firebase.google.com/docs/reference/fcm/rest/v1/projects.messages#AndroidConfig). This is a relay workaround. It requests delivery without offline queuing. Android, connectivity and server policy can still delay or discard a request.
 
 ## Friendly notifications
 
@@ -113,7 +128,7 @@ Button tokens map a logical ID to a specific session and device. HA retains up t
 
 `notify_until_acknowledged` uses an independent lock per device and tag. A new send must succeed before retiring the prior owner. Each session has a finite schedule. On expiry the final alert remains visible by default. An acknowledgement, an explicit stop or a new message with the same tag retires the previous button. Up to 100 active and late-action records are persisted, with active sessions taking priority. The action token lifetime is 24 hours from the initial send.
 
-Restart resumption is opt-in. The [migration guide](UPGRADING.md) explains storage and expiry. Resumption keeps the original deadline, skips missed slots and never replays a backlog. HA can escalate using a final channel change, speech or the [backup person blueprint](../blueprints/automation/escalate_android_alert.yaml). The alert expiry event includes identifiers, reason and attempt count without the original message.
+Config-entry reloads preserve repeats in memory. Restoring message content after a full restart is opt-in. Pending snoozes otherwise use generic text. The [migration guide](UPGRADING.md) explains storage and expiry. Resumption keeps the original deadline, skips missed slots and never replays a backlog. Backups join the remaining slots on that same schedule. HA can escalate using built-in backup recipients, a final channel change, speech or the [backup person blueprint](../blueprints/automation/escalate_android_alert.yaml). The alert expiry event includes identifiers, reason and attempt count without the original message.
 
 ## Find Phone notification behavior
 

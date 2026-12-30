@@ -159,9 +159,13 @@ The card follows Home Assistant’s light or dark theme. The indicator tracks th
 
 ### Optional dashboard controls
 
-In **Settings → Devices & services → Android Device Control**, open **Configure** and select the Android phones or tablets you want to control. Each selection adds a Find Phone button, a ringer mode selector and a media volume slider. Add these entities to a dashboard like any other entity.
+In **Settings → Devices & services → Android Device Control**, open **Configure** and select the Android phones or tablets you want to control. Each selection adds a Find Phone button, a ringer mode selector and a media volume slider. They appear on the existing Mobile App device page, follow its area and can be added to any dashboard. If a device is re-enabled or receives a push registration later, the controls recheck availability automatically. A local retry runs once a minute for missing routes and sends nothing to the phone.
 
 Enable the **Ringer mode** and **Volume level (music)** sensors in Companion to use the audio controls. Controls show the phone’s reported state and are unavailable without a valid sensor reading. Changing the selection updates only the controls. Removing a selection leaves the original Mobile App device and sensors in place.
+
+For a dashboard count, turn on **Show a count of unacknowledged alerts across all phones** in the same options. The **Unacknowledged Android alerts** sensor works even if no devices are selected for controls. It counts phone notifications with usable acknowledgement buttons, including retained alerts, and snoozed reminders. One alert sent to two phones counts as two. The sensor stores no message, device, tag or session details. Use `list_active_alerts` for the details in a script.
+
+You can separately enable **Add a Stop all alerts button for all phones**. Pressing it requests an immediate stop and clear for every managed alert, including backups and retained notifications. Keep this global button on a trusted dashboard. It works without selecting any individual phone controls.
 
 ## Available actions
 
@@ -225,7 +229,7 @@ The integration includes friendly actions for most supported tasks.
 | Action | What it does |
 | --- | --- |
 | `notify` | Send a normal Android notification |
-| `notify_urgent` | Request immediate/high-priority delivery |
+| `notify_urgent` | Send a high-priority message with a bounded offline delivery window |
 | `prompt` | Send a notification with custom buttons |
 | `ask_yes_no` | Send a Yes/No notification |
 | `ask_choice` | Send a notification with up to three choices |
@@ -236,7 +240,9 @@ The integration includes friendly actions for most supported tasks.
 | `notify_image` | Send an image attachment |
 | `notify_live_update` | Start or update an Android 16 Live Update |
 | `notify_until_acknowledged` | Repeat a notification until acknowledged |
-| `stop_notify_until_acknowledged` | Stop a repeating notification |
+| `list_active_alerts` | List unacknowledged alerts, phones and IDs |
+| `stop_notify_until_acknowledged` | Stop by group ID, session ID or recipients and tag |
+| `stop_all_alerts` | Stop and clear all managed alerts across all phones |
 | `clear_notification` | Clear a tagged notification |
 | `remove_notification_channel` | Remove an Android notification channel |
 
@@ -304,7 +310,7 @@ A common pattern is:
 | Brightness and screen timeout | Modify system settings permission |
 | Opening webviews, apps or activities | Display over other apps may be required |
 | Alarms and timers | A compatible clock app must support the requested Android action |
-| Media control | Notification access and an active media session for the selected app |
+| Media control | Notification access and an active media session. Enable the Media session sensor for automatic app selection. |
 | Wake word detection | Home Assistant must be the default digital assistant and microphone access is required |
 | Location | Appropriate location/background permissions; updates are best-effort |
 | BLE and beacon monitoring | Relevant Companion sensors/settings and Android Bluetooth permissions |
@@ -327,9 +333,9 @@ Pick one or more devices, or open **People and areas** in the notification actio
 | `device_id` | Use one Mobile App device ID or a list of IDs. |
 | `person_entity_id` | Use a person such as `person.alex` or a list. A person’s linked Companion trackers take precedence. Without those trackers, the integration uses their HA user’s Android registrations that are not assigned to a person by a tracker. |
 | `area_id` | Use the registry areas assigned to Android devices. A phone’s current location does not change its assigned area. |
-| `home_only` | Filter the whole selection to devices linked to people currently in the `home` state. Used alone, this selects everyone home. |
+| `home_only` | Filter the whole selection to devices linked to people currently in the `home` state. Used alone, this selects everyone home. If nobody qualifies, configured alert backups are contacted immediately. Otherwise the script continues without sending. |
 
-Recipients are combined and deduplicated when the action runs. An empty match raises an error and sends nothing. Check person and tracker links before sending private information, especially on shared accounts. Repeat sessions keep the original device selection.
+Recipients are combined and deduplicated when the action runs. Without alert backups, an invalid selection or no linked person raises an error. If linked people are away or their presence is unknown, a home-only send with no eligible recipients returns `status: no_recipients` and `devices: []` where responses are supported. Check person and tracker links before sending private information, especially on shared accounts. Repeat sessions keep the original device selection.
 
 ### Ask and use the first reply
 
@@ -350,7 +356,9 @@ sequence:
           message: "Accepted on device {{ answer.device_id }}"
 ```
 
-`ask_and_wait` requires a response variable. Choose `answer_type: yes_no` (default), `text` or `choice`. For `choice`, provide one to three `choices` with `id` and `title`. Answers include `status: answered`, `action_id`, `device_id`, `session_id`, `group_id`, `tag` and, for text, `response_text`. A wait defaults to one minute and is limited to one hour. A timeout returns `status: timeout`. An integration unload can return `status: cancelled`. Waiting scripts do not survive a Home Assistant restart.
+`ask_and_wait` requires a response variable. Choose `answer_type: yes_no` (default), `text` or `choice`. For `choice`, provide one to three `choices` with `id` and `title`. Answers include `status: answered`, `action_id`, `device_id`, `session_id`, `group_id`, `tag` and, for text, `response_text`. A wait defaults to one minute and is limited to one hour. A timeout returns `status: timeout`. With nobody home a home-only question returns `status: no_recipients` immediately. An integration unload can return `status: cancelled`. Waiting scripts do not survive a Home Assistant restart.
+
+Use `channel`, `importance` and appearance options just as for other questions. A waiting question requests delivery confirmation by default. On timeout, `answer.received` is true if at least one Companion receipt arrived. Cloud push can queue the question for the remaining wait. The script deadline still applies if the notification arrives late. Check `answer.devices` for each phone’s `dispatched`, `received` and `latency_ms`. A failed send has `dispatched: false`, an `error` and a null receipt status. If every dispatch fails, the action raises an error. A missing receipt is inconclusive. A receipt says nothing about whether anyone read the message. Disable receipts with `confirm_delivery: false` to get `null` for the receipt status.
 
 To send a question without blocking a script, use `ask_yes_no`, `ask_choice`, `ask_text` or `prompt`. Turn on `first_response_wins` to accept one reply and request cleanup on every selected device. Otherwise, each target can respond independently. Keep YAML IDs such as `"yes"` and `"no"` quoted.
 
@@ -426,7 +434,7 @@ data:
 
 ### Urgent notification
 
-`notify_urgent` asks the Companion App for immediate/high-priority delivery.
+`notify_urgent` requests high priority. If the phone is offline, cloud push can hold the message for one hour by default. Change that window with `expires_after` on either `notify_urgent` or `notify`. Ordinary notifications otherwise keep the push provider's default. Use a duration from one second to 28 days. `timeout` controls how long a notification stays visible **after** it arrives.
 
 ```yaml
 action: android_device_control.notify_urgent
@@ -435,6 +443,7 @@ data:
   title: Water leak
   message: Check the utility room.
   tag: water-leak
+  expires_after: "02:00:00"
 ```
 
 This does **not** override Android's notification-channel settings, force maximum volume, or bypass manufacturer restrictions.
@@ -472,6 +481,8 @@ In the automation editor, search for **Android Device Control**. Each trigger ac
 | --- | --- | --- |
 | Phone button pressed or reply sent | `android_device_control.notification_action` | `android_device_control_notification_action` |
 | Notification received | `android_device_control.notification_received` | `android_device_control_notification_received` |
+| Alert stopped or replaced | `android_device_control.notification_ended` | `android_device_control_notification_ended` |
+| Alert snoozed | `android_device_control.notification_snoozed` | `android_device_control_notification_snoozed` |
 | Alert acknowledged | `android_device_control.notification_acknowledged` | `android_device_control_notification_acknowledged` |
 | Alert expired | `android_device_control.notification_expired` | `android_device_control_notification_expired` |
 
@@ -495,7 +506,11 @@ data:
   max_attempts: 5
 ```
 
-Use `stop_notify_until_acknowledged` to stop repeats and request a clear. If a newer question owns the same device and tag, Stop leaves it alone. Use `clear_notification` to dismiss that question explicitly.
+By default, each cloud push can wait until the next repeat. The final notification can queue for one hour unless a clear is scheduled. Use `expires_after` to set a delivery window from one second to 24 hours. An attempt can never queue beyond the next repeat or a scheduled clear. With `clear_on_expiry: false`, a longer window lets the final alert reach a reconnecting phone while the button is still valid. This does not delay the expiry event or add repeats.
+
+Omit `tag` to get a new tag for each alert. A parcel notification then leaves a water leak alert running. Set an explicit tag when a new message should replace an older one. The action returns `tag` and `group_id` for this call and a `session_id` for each dispatched device. An immediate backup can replace a ringing backup from the same tagged selection. If you omit the tag, save the action response or use `list_active_alerts` to find the ID.
+
+Use `stop_notify_until_acknowledged` to stop repeats and request a clear. If a newer question owns the same device and tag, Stop leaves it alone. Use `clear_notification` to dismiss that question explicitly. The same applies to a notification that HA no longer tracks, including one over 24 hours old.
 
 Up to 100 repeating alerts can be active across all devices, including first sends in progress. At the limit, replacing an existing device and tag still works. A new alert returns a dispatch error before sending to that device.
 
@@ -506,13 +521,26 @@ data:
   tag: freezer-door
 ```
 
-An acknowledgement clears that device’s alert. With `first_response_wins: true` it also stops and clears the others. Replacing a device’s notification with the same tag retires its previous session. Keep unrelated tags distinct.
+To stop everyone who received the alert, supply just its `group_id`. Use just `session_id` for one phone. When supplying recipients you **must include a tag**, even for a single alert. This matches the saved selection (including people who left home) or phones that match the selection now. For example, stop Sam by person even if the original alert went to Sam and Alex. Stopping or replacing the last primary ends its backups. The stopped or replaced event fires per phone with `reason` set to `stopped` or `replaced`, plus the tag, device, session and group IDs and attempt count. Use `stop_all_alerts` without fields only when every managed alert should end.
 
+```yaml
+action: android_device_control.list_active_alerts
+data: {}
+response_variable: outstanding
+```
+
+`outstanding.alerts` lists one entry per phone with its device name and ID, tag, group and session IDs, attempts, status, next attempt and deadline in UTC. `outstanding.count` counts these entries, including retained buttons after expiry. This is the integration's view of unanswered alerts. It cannot see the phone's notification tray. Titles, messages and action tokens are excluded.
+
+The acknowledgement event fires as soon as the integration retires the alert, before waiting for phone cleanup. An acknowledgement clears that device’s alert. With `first_response_wins: true` it also stops and clears the others. Replacing a device’s notification with the same tag retires its previous session. Keep unrelated tags distinct.
+
+- **Snooze** adds a second button when you set `snooze_duration` (one minute to one hour). For example, `snooze_duration: "00:10:00"` displays “Remind me in 10 min”. Override the label with `snooze_label`. It clears this phone's notification, schedules the next attempt from the tap and shifts the remaining schedule. Other phones continue independently. The button appears only while another attempt remains. Each issued button works once while the alert is active. If the last push was missed, an earlier unused button can request one additional reminder even after expiry. This works only if HA retained the alert and the reminder is due within 24 hours of the first send. It does not restart escalation, repeat speech or fire a second expiry event. After a full restart, already expired alerts use “A snoozed alert needs attention” because HA has discarded their message text. The snooze event includes `snoozed_until` in UTC.
 - **Expiry** fires once per device with `reason`, `attempts`, `tag`, `device_id` and `session_id`. Reasons are `attempts_exhausted`, `deadline_reached` and `restart`. A retained button can still acknowledge within 24 hours of the first attempt. Set `clear_on_expiry: true` to request removal at the end of the schedule.
-- **Restart or reload** stops repeating by default and reports `restart`. There is no automatic clearing at startup. Set `resume_after_restart: true` to resume at the current slot, skip missed retries and keep the original deadline. This saves the title, message and repeat options in HA storage until the repeats end.
-- **Escalation** can change the final repeat’s channel with `escalation_channel` or speak the message at maximum alarm volume with `escalation_speech: true`. These options need at least two attempts. To notify a backup person, use the [escalation blueprint](blueprints/automation/escalate_android_alert.yaml) or [a custom automation](docs/NOTIFICATION_EXAMPLES.md#escalate-to-another-person).
+- **Recovery during a send** saves button identities before dispatch. If a script is cancelled mid-send (for example by `mode: restart`), HA may have no delivery result. It keeps the possible acknowledgement button for up to 24 hours without repeating the cancelled send. A previously confirmed owner of the same tag takes precedence. A reported failure also preserves that owner unless a matching alert takes over as described below. If Home Assistant stops while a send is in flight, it treats the newest send as potentially delivered. It does not replay the initial message or a repeat already recorded for dispatch. A shutdown between recording and sending can therefore skip that attempt. With resumption enabled, backup phones still waiting to send join the remaining schedule on restart. Script waits are temporary and do not resume.
+- **Reload** preserves active schedules in memory, including when HA reloads after a device is re-enabled. A full **restart** normally ends repeats and reports `restart`. A pending snooze saves its schedule and uses generic reminder text after a restart unless you enable resumption. There is no automatic clearing at startup. Set `resume_after_restart: true` to resume at the current slot, skip missed retries and keep the original deadline. This saves the title, message and repeat options in HA storage until the repeats end.
+- **Escalation** can change the final repeat’s channel with `escalation_channel` or speak the message at maximum alarm volume with `escalation_speech: true`. These options need at least two attempts. Speech is limited to primary phones.
+- **Backup recipients** join the same alert. Open **Escalation** to configure them, the final channel and speech. Select `backup_person` or `backup_device_id`. They receive the original message and acknowledgement button on the last repeat by default. Set `backup_after: 2` to include them starting with attempt three. If no primary qualifies or every primary dispatch fails, backups start immediately with the full schedule, regardless of `home_only`. The response includes `escalated: true` and an `escalation_reason` of `no_recipients` (presence filter), `unlinked` (missing person or phone association), `unavailable` (unresolved devices) or `dispatch_failed`. HA logs a warning for selection and registration errors. If one primary send fails while another primary or backup has a live alert, HA can retry the failed phone on the remaining original attempts. When resending the same explicit tag to the same selection, a successful sibling send allows the new schedule to replace the older primary alert. A changed owner or an explicit stop during dispatch prevents that takeover. Failed backup sends also retry while attempts remain. Check `retry_scheduled` on failed device results. For shared alerts the first acknowledgement cancels pending retries. Independent phones still answer separately. A cloud service accepting a push counts as dispatch even if the phone is offline. In that case the normal backup threshold applies. One acknowledgement clears the whole group automatically. [See the complete example](docs/NOTIFICATION_EXAMPLES.md#escalate-to-another-person). Use the [escalation blueprint](blueprints/automation/escalate_android_alert.yaml) for a separate, differently worded message after expiry.
 
-If HA cannot read the session file, the integration preserves it and retries in the background. Actions that depend on saved sessions return an error until a read succeeds.
+If HA cannot read the session file, the integration preserves it and retries in the background. Actions that depend on saved sessions return an error until a read succeeds. A one-off urgent notification still dispatches independently with a separate tag and no receipt tracking. The response includes `session_tracking: false` and the actual tag.
 
 The integration stores bounded routing and session metadata, including webhook IDs, for up to 24 hours. Regular prompt text and replies are excluded from this file. Removing the integration deletes the session file. Independently, Home Assistant logs, traces and backups may retain data.
 
@@ -903,6 +931,10 @@ Prefer a dedicated Android Device Control action whenever one exists. Dedicated 
 
 ## Troubleshooting
 
+### Download diagnostics
+
+Open **Settings → Devices & services → Android Device Control**. In the integration entry’s three-dot menu select **Download diagnostics**. The report includes the integration version, counts of registrations and push readiness, dashboard configuration counts, notification storage health and session totals. It makes no requests to your phones. The integration leaves out names, device IDs, webhooks, notification text, tags, replies, credentials and location. Review the full Home Assistant download before sharing it with a bug report.
+
 ### I cannot see Android Device Control when adding an integration
 
 Make sure you:
@@ -999,7 +1031,7 @@ The integration resolves the selected Home Assistant device through its Mobile A
 
 This avoids relying on name matching and helps prevent accidentally targeting a different device with a similar name.
 
-For multi-device actions, each target is resolved and sent independently. A stale or failing target does not block valid devices, and notification actions can return per-device dispatch status. `ask_and_wait` returns a single answer, timeout or cancellation.
+For multi-device actions, each target is resolved and sent independently. A stale or failing target does not block valid devices, and notification actions can return per-device dispatch status. `ask_and_wait` returns a single answer, timeout, cancellation or empty home selection.
 
 ### Brightness
 
@@ -1019,7 +1051,20 @@ data:
 
 Use exactly one of `level` (an absolute Android volume step) or `percentage` (a whole number from 0 to 100). Percentage mode requires the matching enabled Companion volume sensor with a valid current reading and `min` and `max` attributes. The integration scales each phone separately and rounds to the nearest step. For a call stream with a minimum of 1, 0% requests level 1. Use `level` when a sensor is unavailable.
 
+### Control media without choosing an app
+
+Enable **Media session** in Companion and grant notification access. Sensor updates can be about 15 minutes apart, so a recent app switch may leave the wrong app selected. Set `app` or `package_name` when targeting a specific player. Leave both `app` and `package_name` blank. Each target uses its own sensor to find one playing app. If none are playing, one paused app can be selected. A missing, disabled or ambiguous sensor cannot select an app. Choose an explicit `app` or `package_name` in that case.
+
+```yaml
+action: android_device_control.media_control
+data:
+  device_id: YOUR_DEVICE_ID
+  media_command: pause
+```
+
 ### Intent/provider behaviour
+
+`dial_number` also accepts dial codes. Quote a value such as `phone_number: "*100#"` in YAML. This opens Android's dial screen with `ACTION_DIAL`. The integration does not request a direct call. Dialler and carrier support for codes varies.
 
 `show_map` and `navigate_to` preserve coordinate precision, including small decimal values. `navigate_to` can use Android’s standard map handling, Google Maps, or Waze. `compose_sms` encodes spaces as `%20` and literal plus signs as `%2B`. The receiving app controls how it renders the text.
 
