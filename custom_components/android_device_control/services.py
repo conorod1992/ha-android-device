@@ -7,6 +7,7 @@ import logging
 import re
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from dataclasses import replace
 from datetime import timedelta
 from functools import partial
 from math import ceil
@@ -496,7 +497,13 @@ async def _async_dispatch_with_response(
             translation_key="dispatch_failed",
             translation_placeholders={"devices": _failure_device_names(response)},
         )
-    return {"devices": response}
+    return _device_response(response)
+
+
+def _device_response(devices: list[dict[str, Any]]) -> dict[str, Any]:
+    if not devices:
+        return {"status": "no_recipients", "devices": []}
+    return {"devices": devices}
 
 
 async def _async_notification(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any]:
@@ -556,7 +563,7 @@ async def _async_test_phone(hass: HomeAssistant, call: ServiceCall) -> dict[str,
             item.update(
                 status="error", received=False, latency_ms=None, session_id=None
             )
-    return {"devices": devices}
+    return _device_response(devices)
 
 
 async def _async_ask_and_wait(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any]:
@@ -685,7 +692,7 @@ async def _async_prompt(
             translation_key="dispatch_failed",
             translation_placeholders={"devices": _failure_device_names(devices)},
         )
-    return {"devices": devices}
+    return _device_response(devices)
 
 
 def _backup_recipients(
@@ -742,17 +749,64 @@ def _validate_alert_options(data: dict[str, Any]) -> None:
         )
 
 
+async def _dispatch_alerts(
+    hass: HomeAssistant,
+    targets: list[AndroidTarget] | tuple[AndroidTarget, ...],
+    options: AcknowledgementOptions,
+    devices: list[dict[str, Any]],
+) -> None:
+    manager = get_notification_manager(hass, partial(_async_send, hass))
+    results = await asyncio.gather(
+        *(manager.async_start_acknowledgement(target, options) for target in targets),
+        return_exceptions=True,
+    )
+    for target, result in zip(targets, results, strict=True):
+        item: dict[str, Any] = {
+            "device_id": target.device_id,
+            "device_name": target.device_name,
+            "dispatched": not isinstance(result, BaseException),
+        }
+        if isinstance(result, BaseException):
+            item["error"] = str(result)
+        else:
+            item.update(
+                session_id=result.session_id,
+                attempt=1,
+                tag=options.tag,
+                group_id=options.origin.group_id if options.origin else None,
+            )
+            if result.initial_error is not None:
+                item.update(
+                    dispatched=False, retry_scheduled=True, error=result.initial_error
+                )
+        devices.append(item)
+
+
+def _primary_targets(
+    hass: HomeAssistant, data: dict[str, Any], has_backup: bool
+) -> tuple[list[AndroidTarget], list[dict[str, Any]]]:
+    try:
+        ids = notification_recipients(hass, dict(data))
+    except vol.Invalid:
+        if not has_backup or not any(
+            data.get(k)
+            for k in ("device_id", "person_entity_id", "area_id", "home_only")
+        ):
+            raise
+        return [], []
+    return _resolve_targets_independently(hass, ids, diagnostic=has_backup)
+
+
 async def _async_notify_until_acknowledged(
     hass: HomeAssistant, call: ServiceCall
 ) -> dict[str, Any]:
     """Start one bounded managed session per selected Android device."""
     data = dict(call.data)
-    targets, devices = _resolve_targets_independently(
-        hass, notification_recipients(hass, data)
-    )
     _validate_alert_options(data)
-    if not targets:
-        return {"devices": []}
+    has_backup = bool(data.get("backup_person") or data.get("backup_device_id"))
+    targets, devices = _primary_targets(hass, data, has_backup)
+    if not targets and not has_backup:
+        return _device_response([])
     backups, backup_errors = _backup_recipients(hass, data, targets)
     if backup_errors:
         _LOGGER.warning("Backup selection incomplete. Check the alert response.")
@@ -785,28 +839,20 @@ async def _async_notify_until_acknowledged(
         repeat_interval=data["repeat_interval"].total_seconds(),
         max_attempts=data["max_attempts"],
     )
-    manager = get_notification_manager(hass, partial(_async_send, hass))
-    results = await asyncio.gather(
-        *(manager.async_start_acknowledgement(target, options) for target in targets),
-        return_exceptions=True,
-    )
-    for target, result in zip(targets, results, strict=True):
-        item: dict[str, Any] = {
-            "device_id": target.device_id,
-            "device_name": target.device_name,
-            "dispatched": not isinstance(result, BaseException),
-        }
-        if isinstance(result, BaseException):
-            item["error"] = str(result)
-        else:
-            item.update(
-                session_id=result.session_id,
-                attempt=1,
-                tag=options.tag,
-                group_id=origin.group_id,
-            )
-        devices.append(item)
-    if devices and not any(item["dispatched"] for item in devices):
+    await _dispatch_alerts(hass, targets, options, devices)
+    fallback = not any(item["dispatched"] for item in devices)
+    if fallback and backups:
+        fallback_options = replace(
+            options,
+            origin=replace(origin, backup=True),
+            backup_targets=(),
+            backup_after=0,
+            escalation_speech=False,
+        )
+        await _dispatch_alerts(hass, backups, fallback_options, devices)
+    if not any(item["dispatched"] or item.get("retry_scheduled") for item in devices):
+        if not devices:
+            raise HomeAssistantError("No primary or backup recipient is available")
         raise HomeAssistantError(
             translation_domain=DOMAIN,
             translation_key="dispatch_failed",
@@ -816,6 +862,14 @@ async def _async_notify_until_acknowledged(
         "devices": devices,
         "tag": options.tag,
         "group_id": origin.group_id,
+        **(
+            {
+                "escalated": True,
+                "escalation_reason": "dispatch_failed" if targets else "no_recipients",
+            }
+            if fallback
+            else {}
+        ),
         **({"backup_errors": backup_errors} if backup_errors else {}),
         **(
             {"backup_device_ids": [target.device_id for target in backups]}

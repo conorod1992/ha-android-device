@@ -89,6 +89,11 @@ def notification_recipients(hass: HomeAssistant, data: dict[str, Any]) -> list[s
         if home_only:
             if (explicit or people or areas) and not selected.intersection(devices):
                 raise vol.Invalid("No Android devices match these recipients")
+            candidates = selected if explicit or people or areas else set(devices)
+            if not any(
+                ids & candidates & devices.keys() for ids in assignments.values()
+            ):
+                raise vol.Invalid("No selected Android phone is linked to a person")
             home = {
                 device_id
                 for person, ids in assignments.items()

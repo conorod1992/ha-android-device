@@ -382,7 +382,7 @@ async def test_old_acknowledgement_click_cannot_clear_replacement(resources):
     gate.release.set()
     new, _ = await asyncio.wait_for(asyncio.gather(start, action), 2)
     assert calls == ["old", "new"]
-    assert [data["reason"] for _,data in hass.bus.fired] == ["replaced"]
+    assert [data["reason"] for _, data in hass.bus.fired] == ["replaced"]
     assert manager.acknowledgements[new.key] is new
 
 

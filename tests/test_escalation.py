@@ -144,7 +144,8 @@ async def test_failed_backup_does_not_cancel_primary(monkeypatch, caplog):
     recorder = Recorder()
 
     async def send(target, body):
-        if target == BACKUP:
+        if target == BACKUP and not any(t == BACKUP for t, _ in recorder.calls):
+            recorder.calls.append((target, body))
             raise OSError("Backup offline")
         await recorder.send(target, body)
 
@@ -153,8 +154,9 @@ async def test_failed_backup_does_not_cancel_primary(monkeypatch, caplog):
         first = await manager.async_start_acknowledgement(PHONE, options())
         await advance(manager, monkeypatch, first.created_at + 61)
         assert "Could not dispatch a backup alert" in caplog.text
-        assert list(manager.acknowledgements.values()) == [first]
+        assert len(manager.acknowledgements) == 2
         await advance(manager, monkeypatch, first.created_at + 121)
+        assert len([t for t, _ in recorder.calls if t == BACKUP]) == 2
         assert first.attempts_sent == 3
     finally:
         await manager.async_shutdown()

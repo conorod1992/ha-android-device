@@ -770,16 +770,41 @@ class NotificationManager:
             for item in self.acknowledgements.values()
         )
 
-    def _ensure_alert_open(self, options: AcknowledgementOptions) -> None:
+    def _ensure_alert_open(
+        self, options: AcknowledgementOptions, started_at: float | None
+    ) -> None:
         ensure_running(self._closing)
         if options.group and options.group.winner:
             raise HomeAssistantError("Alert already acknowledged")
         if (
             options.origin
             and options.origin.backup
+            and started_at is not None
             and not self._has_active_primary(options.group)
         ):
             raise HomeAssistantError("Original alert is no longer active")
+
+    async def _send_initial_alert(self, session: AcknowledgementSession) -> None:
+        """Retry failed backups without retiring another owner."""
+        try:
+            await self._send_acknowledgement_attempt(session)
+        except Exception as err:
+            options = session.options
+            if (
+                not options.origin
+                or not options.origin.backup
+                or session.next_slot >= options.max_attempts
+                or any(
+                    item.key == session.key
+                    for item in self.stale_acknowledgements.values()
+                )
+            ):
+                raise
+            session.initial_error = str(err)
+            _LOGGER.warning(
+                "Could not dispatch a backup alert to %s. Retrying at the next slot",
+                session.target.device_name,
+            )
 
     async def async_start_acknowledgement(
         self,
@@ -794,12 +819,14 @@ class NotificationManager:
         key = (target.device_id, options.tag)
         old: AcknowledgementSession | None = None
         async with self._ack_locks.get(key):
-            self._ensure_alert_open(options)
+            self._ensure_alert_open(options, started_at)
             old = self.acknowledgements.get(key)
             if (
                 options.origin
                 and options.origin.backup
-                and self._backup_conflict(key, options, started_at)
+                and self._backup_conflict(
+                    key, options, started_at if started_at is not None else time.time()
+                )
             ):
                 raise HomeAssistantError(
                     "Backup tag already belongs to another notification"
@@ -826,8 +853,8 @@ class NotificationManager:
                 options.group.backup_plan.pending.discard(target.device_id)
             try:
                 await self._async_save()
-                self._ensure_alert_open(options)
-                await self._send_acknowledgement_attempt(session)
+                self._ensure_alert_open(options, started_at)
+                await self._send_initial_alert(session)
                 ensure_running(self._closing)
             except (Exception, asyncio.CancelledError):
                 self._pending_acknowledgements.pop(session.action_token, None)

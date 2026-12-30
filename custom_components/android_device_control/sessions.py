@@ -155,6 +155,7 @@ class AcknowledgementSession:
     next_slot: int = 1
     schedule_shift: float = 0
     snoozed: bool = False
+    initial_error: str | None = None
     stop_requests: int = 0
     rescheduled: asyncio.Event = field(default_factory=asyncio.Event)
 

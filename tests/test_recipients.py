@@ -160,7 +160,7 @@ async def test_empty_home_is_a_successful_no_op(household, action, options):
     result = await invoke(household, action, home_only=True, **options)
     if action == "clear_notification":
         assert result is None
-    elif action == "ask_and_wait":
+    elif action != "stop_notify_until_acknowledged":
         assert result == {"status": "no_recipients", "devices": []}
     else:
         assert result == {"devices": []}
@@ -528,3 +528,52 @@ async def test_stop_or_replace_removes_active_backup(
     if replace_old:
         await advance(manager, monkeypatch, first.created_at + 122)
         assert manager.acknowledgements["tablet", "door"].options.message == "second"
+
+
+@pytest.mark.parametrize(
+    "failure", ["away", "missing", "offline", "unloaded", "unknown", "unlinked"]
+)
+async def test_immediate_fallback(household, monkeypatch, failure):
+    selection = {"device_id": "android"}
+    manager = household.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
+    sent = []
+
+    async def send_alert(target, _body):
+        if failure == "offline" and target.device_id == "android":
+            raise OSError("offline")
+        sent.append(target.device_id)
+
+    manager._send = send_alert
+    if failure == "unloaded":
+        original = services.resolve_android_targets
+
+        def resolve(hass, ids):
+            if ids == ["android"]:
+                raise ServiceValidationError("unavailable")
+            return original(hass, ids)
+
+        monkeypatch.setattr(services, "resolve_android_targets", resolve)
+    if failure == "missing":
+        selection = {"person_entity_id": "person.missing"}
+    if failure in ("away", "unknown", "unlinked"):
+        selection = {"home_only": True}
+        household.states.is_state = lambda *_: False
+        if failure == "unknown":
+            selection["person_entity_id"] = "person.charlie"
+        if failure == "unlinked":
+            household.states.async_all = lambda _: []
+            with pytest.raises(ServiceValidationError, match="linked"):
+                await send(household, home_only=True)
+    result = await invoke(
+        household,
+        "notify_until_acknowledged",
+        title="Leak",
+        message="Water",
+        backup_device_id="tablet",
+        **selection,
+    )
+    assert result["escalated"]
+    assert sent == ["tablet"]
+    assert result["devices"][-1]["dispatched"]
+    assert (await invoke(household, "list_active_alerts"))["alerts"][0]["backup"]
+    assert len((await invoke(household, "stop_all_alerts"))["devices"]) == 1
