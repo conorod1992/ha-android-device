@@ -14,7 +14,7 @@ from homeassistant.helpers.storage import Store
 
 from .card import async_setup_card
 from .const import CONF_ALERT_COUNT, CONF_DASHBOARD_DEVICES
-from .notifications import STORE_KEY, STORE_VERSION
+from .notifications import STORE_KEY, STORE_VERSION, reload_cache_key
 from .services import async_register_services, async_unregister_services
 
 _PLATFORMS = (Platform.BUTTON, Platform.SELECT, Platform.NUMBER)
@@ -115,4 +115,5 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_remove_entry(hass: HomeAssistant, _entry: ConfigEntry) -> None:
     """Forget private session metadata only on permanent entry deletion."""
+    hass.data.pop(reload_cache_key(_entry.entry_id), None)
     await Store(hass, STORE_VERSION, STORE_KEY).async_remove()

@@ -88,16 +88,11 @@ def describe_alert(
     if active and active.session_id == record.session_id:
         options = active.options
         result.update(
-            status="repeating"
-            if active.next_slot < options.max_attempts
-            else "waiting",
+            status="repeating" if active.next_slot < active.slot_limit else "waiting",
             max_attempts=options.max_attempts,
             expires_at=_utc(active.expires_at),
         )
-        if (
-            active.next_slot < options.max_attempts
-            and active.next_due < active.expires_at
-        ):
+        if active.next_slot < active.slot_limit and active.next_due < active.expires_at:
             result["next_attempt_at"] = _utc(active.next_due)
         if options.backup_targets and options.group:
             result["backup_count"] = len(options.backup_targets)

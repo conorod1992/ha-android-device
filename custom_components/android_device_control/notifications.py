@@ -24,6 +24,7 @@ from homeassistant.helpers.storage import Store
 from .commands import IMMEDIATE_DELIVERY, payload, tts_payload
 from .const import (
     ACK_NOTIFICATION_ACTION_PREFIX,
+    DATA_CONFIG_ENTRY,
     DATA_NOTIFICATION_MANAGER,
     DOMAIN,
     EVENT_MOBILE_APP_NOTIFICATION_ACTION,
@@ -105,6 +106,7 @@ def _new_alert_session(
             raise HomeAssistantError("Backup alert has expired")
         elapsed = (now - started_at - schedule_shift) / options.repeat_interval
         session.next_slot = max(1, int(elapsed) + 1)
+    session.offer_snooze(time.time())
     return session
 
 
@@ -124,6 +126,18 @@ def _action_payloads(
             action_data["behavior"] = "textInput"
         action_payloads.append(action_data)
     return action_payloads
+
+
+def _record_dispatch(
+    group: ResponseGroup | None,
+    target: AndroidTarget,
+    error: BaseException | None = None,
+) -> None:
+    if group:
+        delivery = group.deliveries[target.device_id]
+        delivery["dispatched"] = error is None
+        if error is not None:
+            delivery.update(received=None, error=str(error) or "Cancelled")
 
 
 class NotificationManager:
@@ -149,7 +163,7 @@ class NotificationManager:
         )
         self._loaded = self._store is None
         self._last_count: int | None = None
-        self._save_failed = False
+        self.reload_alerts: list[dict[str, Any]] | None = None
         self._load_lock = asyncio.Lock()
         self.prompts: OrderedDict[str, PromptSession] = OrderedDict()
         self.confirmations: OrderedDict[str, ConfirmationSession] = OrderedDict()
@@ -302,6 +316,12 @@ class NotificationManager:
                     "Cannot read notification sessions. Try again later."
                 ) from err
             ensure_running(self._closing)
+            if self.reload_alerts is not None:
+                raw = {
+                    **(raw if isinstance(raw, dict) else {}),
+                    "acknowledgements": self.reload_alerts,
+                }
+                self.reload_alerts = None
             if isinstance(raw, dict):
                 self._restore(raw)
             self._loaded = True
@@ -429,7 +449,7 @@ class NotificationManager:
             f"{DOMAIN} acknowledgement {session.target.device_id}",
         )
 
-    def _saved_alerts(self) -> list[dict[str, Any]]:
+    def _saved_alerts(self, *, in_memory: bool = False) -> list[dict[str, Any]]:
         # Prefer active alerts over late tokens if the storage bound is reached.
         records = [
             stale_ack_to_dict(item)
@@ -448,7 +468,7 @@ class NotificationManager:
         for session in owners.values():
             if session.options.group and session.options.group.winner:
                 continue
-            record = ack_to_dict(session)
+            record = ack_to_dict(session, in_memory=in_memory)
             record["attempts_sent"] = max(1, session.attempts_sent)
             records.append(record)
         return records[-MAX_PERSISTED_ACKNOWLEDGEMENTS:]
@@ -596,17 +616,13 @@ class NotificationManager:
                 {"title": title, "message": message, "data": notification_data},
                 prompt=session,
             )
-            if waiting:
-                waiting.deliveries[target.device_id]["dispatched"] = True
+            _record_dispatch(waiting, target)
             session.pending = False
             if session.closed:
                 await self._async_close_prompt(session)
             ensure_running(self._closing)
         except (Exception, asyncio.CancelledError) as err:
-            if waiting:
-                waiting.deliveries[target.device_id].update(
-                    dispatched=False, received=None, error=str(err)
-                )
+            _record_dispatch(waiting, target, err)
             self.prompts.pop(session_id, None)
             self.confirmations.pop(session_id, None)
             await self._async_save()
@@ -1021,7 +1037,7 @@ class NotificationManager:
             await self._clear(target, tag)
             return False
 
-    async def async_shutdown(self) -> None:
+    async def async_shutdown(self, *, reload_key: str | None = None) -> None:
         """Cancel tasks and listeners without network cleanup."""
         self._closing = True
         for key in self._waiters:
@@ -1045,6 +1061,16 @@ class NotificationManager:
         for lock in self._ack_locks.active():
             async with lock:
                 pass
+        await self._cancel_repeat_tasks()
+        if reload_key and self._loaded and self.acknowledgements:
+            self._handover(reload_key)
+        self.acknowledgements.clear()
+        self._pending_acknowledgements.clear()
+        self.prompts.clear()
+        self.confirmations.clear()
+        self.stale_acknowledgements.clear()
+
+    async def _cancel_repeat_tasks(self) -> None:
         sessions = list(self.acknowledgements.values())
         for session in sessions:
             session.stop_event.set()
@@ -1053,11 +1079,17 @@ class NotificationManager:
         tasks = [session.task for session in sessions if session.task is not None]
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        self.acknowledgements.clear()
-        self._pending_acknowledgements.clear()
-        self.prompts.clear()
-        self.confirmations.clear()
-        self.stale_acknowledgements.clear()
+
+    def _handover(self, key: str) -> None:
+        """Bridge a config-entry reload without writing private content to disk."""
+        snapshot = self._saved_alerts(in_memory=True)
+        self.hass.data[key] = snapshot
+
+        def forget() -> None:
+            if self.hass.data.get(key) is snapshot:
+                self.hass.data.pop(key, None)
+
+        self.hass.loop.call_later(60, forget)
 
     async def _async_repeat_acknowledgement(
         self, session: AcknowledgementSession, *, resumed: bool = False
@@ -1090,14 +1122,8 @@ class NotificationManager:
                 if session.rescheduled.is_set() or session.stop_requests:
                     continue
                 now = time.time()
-                elapsed = (
-                    now - session.created_at - session.schedule_shift
-                ) / options.repeat_interval
-                session.next_slot = max(session.next_slot, int(elapsed))
-                if (
-                    session.next_slot >= options.max_attempts
-                    or now >= session.expires_at
-                ):
+                session.advance_schedule(now)
+                if session.next_slot >= session.slot_limit or now >= session.expires_at:
                     await self._async_expire_locked(session)
                     return
                 session.snoozed = False
@@ -1106,6 +1132,7 @@ class NotificationManager:
                 # before a push or final spoken alert can reach the phone.
                 session.next_slot += 1
                 session.attempts_sent += 1
+                session.offer_snooze(now)
                 await self._async_save()
                 if self._closing or (options.group and options.group.winner):
                     return
@@ -1124,6 +1151,7 @@ class NotificationManager:
             or group.backup_started
             or not origin
             or not options.backup_targets
+            or session.extra_reminder
             or session.next_slot < options.backup_after
         ):
             return
@@ -1256,10 +1284,7 @@ class NotificationManager:
     ) -> None:
         channel = session.options.channel
         next_slot = session.next_slot
-        if (
-            next_slot == session.options.max_attempts
-            and session.options.escalation_channel
-        ):
+        if next_slot == session.slot_limit and session.options.escalation_channel:
             channel = session.options.escalation_channel
         data = {
             "tag": session.options.tag,
@@ -1278,11 +1303,7 @@ class NotificationManager:
             ],
         }
         duration = session.options.snooze_duration
-        if (
-            duration
-            and next_slot < session.options.max_attempts
-            and time.time() + duration < session.created_at + SESSION_TTL
-        ):
+        if duration and next_slot in session.available_snoozes:
             delay = (
                 f"{duration / 60:g} min" if duration % 60 == 0 else f"{duration:g} sec"
             )
@@ -1330,7 +1351,7 @@ class NotificationManager:
         )
 
     async def _async_handle_snooze(self, token: str, event: Event) -> None:
-        """Consume the current Snooze button once and defer this phone only."""
+        """Accept each issued button once, including a delayed earlier push."""
         _, _, action = token.removeprefix(SNOOZE_ACTION_PREFIX).partition("_")
         session = self._active_token(action)
         if session is None or event.data.get("webhook_id") not in (
@@ -1347,12 +1368,22 @@ class NotificationManager:
                 or (options.group and options.group.winner)
                 or not options.snooze_duration
                 or session.snoozed
-                or session.next_slot >= options.max_attempts
-                or token != session.snooze_action(session.next_slot)
+                or session.next_slot > options.max_attempts
                 or now >= session.expires_at
                 or now + options.snooze_duration >= session.created_at + SESSION_TTL
             ):
                 return
+            slot = next(
+                (
+                    n
+                    for n in session.available_snoozes
+                    if token == session.snooze_action(n)
+                ),
+                None,
+            )
+            if slot is None:
+                return
+            session.available_snoozes.remove(slot)
             session.snooze(now)
             await self._async_save()
             record = StaleAcknowledgement.from_session(session)
@@ -1692,9 +1723,18 @@ def get_notification_manager(
     manager = domain_data.get(DATA_NOTIFICATION_MANAGER)
     if manager is None:
         manager = NotificationManager(hass, send)
+        if entry := domain_data.get(DATA_CONFIG_ENTRY):
+            manager.reload_alerts = hass.data.pop(
+                reload_cache_key(entry.entry_id), None
+            )
         manager.async_register()
         domain_data[DATA_NOTIFICATION_MANAGER] = manager
     return manager
+
+
+def reload_cache_key(entry_id: str) -> str:
+    """Scope reload handover to the same entry in this HA process."""
+    return f"{DOMAIN}_reload_{entry_id}"
 
 
 async def async_remove_notification_manager(hass: HomeAssistant) -> None:
@@ -1702,6 +1742,12 @@ async def async_remove_notification_manager(hass: HomeAssistant) -> None:
     domain_data = hass.data.get(DOMAIN, {})
     manager = domain_data.pop(DATA_NOTIFICATION_MANAGER, None)
     if manager is not None:
-        await manager.async_shutdown()
+        entry = domain_data.get(DATA_CONFIG_ENTRY)
+        key = (
+            reload_cache_key(entry.entry_id)
+            if entry and not entry.disabled_by and not hass.is_stopping
+            else None
+        )
+        await manager.async_shutdown(reload_key=key)
     if not domain_data:
         hass.data.pop(DOMAIN, None)

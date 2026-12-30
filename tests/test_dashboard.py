@@ -383,3 +383,41 @@ async def test_diagnostics_omit_private_routes_and_resumable_content(configured)
     assert report["notifications"]["active_alerts"] == 1
     assert report["notifications"]["store_loaded"]
     assert len(calls) == 1
+
+
+async def test_device_reenable_reload_preserves_default_alerts(
+    configured, monkeypatch, tmp_path
+):
+    hass, config, phone, calls = configured
+    await enable_dashboard(hass, config, phone)
+    manager = hass.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
+    for tag in ("door", "leak"):
+        await hass.services.async_call(
+            DOMAIN,
+            "notify_until_acknowledged",
+            {
+                "device_id": phone.id,
+                "title": "Hidden title",
+                "message": "Hidden body",
+                "tag": tag,
+            },
+            blocking=True,
+        )
+    before = {s.session_id: s.next_due for s in manager.acknowledgements.values()}
+    monkeypatch.setattr(config_entries, "RELOAD_AFTER_UPDATE_DELAY", 0.05)
+    devices = dr.async_get(hass)
+    devices.async_update_device(phone.id, disabled_by=dr.DeviceEntryDisabler.USER)
+    await hass.async_block_till_done()
+    devices.async_update_device(phone.id, disabled_by=None)
+    await hass.async_block_till_done()
+    await asyncio.sleep(0.2)
+    await hass.async_block_till_done()
+    after = hass.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
+    assert after is not manager
+    await after._async_ensure_loaded()
+    assert {s.session_id: s.next_due for s in after.acknowledgements.values()} == before
+    assert all(
+        s.options.message == "Hidden body" for s in after.acknowledgements.values()
+    )
+    assert len(calls) == 2
+    assert "Hidden" not in json.dumps(await after._store.async_load())

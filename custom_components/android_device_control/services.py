@@ -655,13 +655,17 @@ async def _async_prompt(
     actions = _prompt_actions(service, data)
     presentation = presentation_data(data)
     if group:
-        for failure in devices:
-            group.deliveries[failure["device_id"]] = {
-                **failure,
-                "received": None,
-                "session_id": None,
-                "latency_ms": None,
+        group.deliveries.update(
+            {
+                failure["device_id"]: {
+                    **failure,
+                    "received": None,
+                    "session_id": None,
+                    "latency_ms": None,
+                }
+                for failure in devices
             }
+        )
     manager = get_notification_manager(hass, partial(_async_send, hass))
     results = await asyncio.gather(
         *(

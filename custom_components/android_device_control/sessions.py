@@ -156,9 +156,35 @@ class AcknowledgementSession:
     next_slot: int = 1
     schedule_shift: float = 0
     snoozed: bool = False
+    extra_reminder: bool = False
+    available_snoozes: set[int] = field(default_factory=set)
     initial_error: str | None = None
     stop_requests: int = 0
     rescheduled: asyncio.Event = field(default_factory=asyncio.Event)
+
+    @property
+    def slot_limit(self) -> int:
+        """Allow one promised reminder when the last push missed the phone."""
+        return self.options.max_attempts + int(self.extra_reminder)
+
+    def advance_schedule(self,now:float)->None:
+        """Skip missed attempts but honor a pending reminder after downtime."""
+        if self.snoozed and self.expires_at <= now < self.created_at+SESSION_TTL:
+            self.next_slot=self.slot_limit-1
+            self.schedule_shift+=now-self.next_due
+            return
+        elapsed=(now-self.created_at-self.schedule_shift)/self.options.repeat_interval
+        self.next_slot=max(self.next_slot,int(elapsed))
+
+    def offer_snooze(self, now: float) -> None:
+        """Journal only buttons offered before the final attempt."""
+        duration = self.options.snooze_duration
+        if (
+            duration
+            and self.next_slot < self.options.max_attempts
+            and now + duration < self.created_at + SESSION_TTL
+        ):
+            self.available_snoozes.add(self.next_slot)
 
     @property
     def next_due(self) -> float:
@@ -176,7 +202,7 @@ class AcknowledgementSession:
             self.created_at + SESSION_TTL,
             self.created_at
             + self.schedule_shift
-            + self.options.max_attempts * self.options.repeat_interval,
+            + self.slot_limit * self.options.repeat_interval,
         )
 
     def attempt_ttl_ms(self, now: float) -> int:
@@ -184,7 +210,7 @@ class AcknowledgementSession:
         options = self.options
         interval = options.repeat_interval
         window = options.expires_after or interval
-        if self.next_slot == options.max_attempts and not options.clear_on_expiry:
+        if self.next_slot == self.slot_limit and not options.clear_on_expiry:
             # A retained final button remains usable after repeats end.
             window = options.expires_after or 3600
             until = self.created_at + SESSION_TTL
@@ -201,10 +227,12 @@ class AcknowledgementSession:
         return f"{SNOOZE_ACTION_PREFIX}{slot}_{self.action_token}"
 
     def snooze(self, now: float) -> None:
-        """Rebase the remaining schedule without granting extra attempts."""
+        """Rebase the remaining schedule from this tap."""
         duration = self.options.snooze_duration
         if not duration:
             return
+        if self.next_slot == self.options.max_attempts:
+            self.extra_reminder = True
         self.schedule_shift = (
             now
             + duration
@@ -313,13 +341,16 @@ def confirmation_to_dict(session: ConfirmationSession) -> dict[str, Any]:
     }
 
 
-def ack_to_dict(session: AcknowledgementSession) -> dict[str, Any]:
+def ack_to_dict(
+    session: AcknowledgementSession, *, in_memory: bool = False
+) -> dict[str, Any]:
     """Keep title and message only while resumption is explicitly enabled."""
     data = stale_ack_to_dict(StaleAcknowledgement.from_session(session))
     data["active"] = True
     options = session.options
-    if options.resume_after_restart:
+    if options.resume_after_restart or in_memory or session.snoozed:
         data["resume"] = {
+            "resume_after_restart": options.resume_after_restart,
             "title": options.title,
             "message": options.message,
             "channel": options.channel,
@@ -335,12 +366,24 @@ def ack_to_dict(session: AcknowledgementSession) -> dict[str, Any]:
             "snooze_label": options.snooze_label,
             "schedule_shift": session.schedule_shift,
             "snoozed": session.snoozed,
+            "available_snoozes": sorted(session.available_snoozes),
+            "extra_reminder": session.extra_reminder,
             "backup_targets": [
                 target_to_dict(target) for target in options.backup_targets
             ],
             "backup_after": options.backup_after,
             "backup_started": bool(options.group and options.group.backup_started),
         }
+        if not (options.resume_after_restart or in_memory):
+            # A tap promises a reminder. Keep private text and custom labels
+            # out of storage unless message persistence was explicitly enabled.
+            data["resume"].update(
+                title="Snoozed alert",
+                message="An alert you snoozed needs attention.",
+                acknowledgement_label="Acknowledge",
+                snooze_label=None,
+                escalation_speech=False,
+            )
         if (
             options.backup_targets
             and options.group
@@ -462,7 +505,7 @@ def restore_acknowledgement(
     if (
         not math.isfinite(stale.created_at)
         or stale.created_at < cutoff
-        or not 1 <= stale.attempts_sent <= MAX_ACK_ATTEMPTS
+        or not 1 <= stale.attempts_sent <= MAX_ACK_ATTEMPTS + 1
         or not stale.action_token.startswith(ACK_NOTIFICATION_ACTION_PREFIX)
     ):
         raise ValueError("Invalid acknowledgement metadata")
@@ -477,6 +520,14 @@ def restore_acknowledgement(
     interval = float(data["repeat_interval"])
     limit = int(data["max_attempts"])
     slot = int(data["next_slot"])
+    extra = data.get("extra_reminder") is True
+    available = data.get(
+        "available_snoozes", [slot] if slot < limit and not data.get("snoozed") else []
+    )
+    if not isinstance(available, list) or any(
+        type(n) is not int or not 1 <= n <= slot or n >= limit for n in available
+    ):
+        raise ValueError("Invalid snooze buttons")
     duration = data.get("snooze_duration")
     window = data.get("expires_after")
     if window is not None:
@@ -490,7 +541,9 @@ def restore_acknowledgement(
             raise ValueError("Invalid snooze duration")
     if not (
         MIN_ACK_REPEAT_INTERVAL <= interval <= MAX_ACK_REPEAT_INTERVAL
-        and stale.attempts_sent <= slot <= limit <= MAX_ACK_ATTEMPTS
+        and stale.attempts_sent <= slot <= limit + int(extra)
+        and limit <= MAX_ACK_ATTEMPTS
+        and (not extra or (duration and slot >= limit))
         # After a snooze the next slot can fall beyond the token lifetime.
         # The previous slot must still be valid. expires_at caps the wait.
         and 0 <= slot * interval + shift < SESSION_TTL + interval
@@ -517,7 +570,7 @@ def restore_acknowledgement(
         if data.get("snooze_label")
         else None,
         max_attempts=limit,
-        resume_after_restart=True,
+        resume_after_restart=data.get("resume_after_restart", True) is True,
         clear_on_expiry=data.get("clear_on_expiry") is True,
         expires_after=window,
         escalation_channel=_string(data, "escalation_channel")
@@ -537,6 +590,8 @@ def restore_acknowledgement(
         attempts_sent=stale.attempts_sent,
         created_at=stale.created_at,
         next_slot=slot,
+        extra_reminder=extra,
+        available_snoozes=set(available),
         snoozed=data.get("snoozed") is True,
         schedule_shift=shift,
     )

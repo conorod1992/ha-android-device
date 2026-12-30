@@ -441,3 +441,49 @@ async def test_custom_queue_window_survives_reload_and_respects_button_lifetime(
         assert recorder.calls[-1][1]["data"]["ttl"] == last_ttl
     finally:
         await manager.async_shutdown()
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("final", [False, True])
+async def test_older_snooze_survives_missed_push_and_default_restart(
+    monkeypatch, restart, final
+):
+    hass, recorder, store = FakeHass(), Recorder(), FakeStore()
+    manager = NotificationManager(hass, recorder.send, store)
+    try:
+        session = await manager.async_start_acknowledgement(
+            PHONE,
+            ack_options(
+                snooze_duration=120, repeat_interval=60, max_attempts=2 if final else 3
+            ),
+        )
+        event = SimpleNamespace(data=recorder.calls[0][1]["data"]["actions"][1])
+        now = session.created_at + 61
+        monkeypatch.setattr(notifications.time, "time", lambda: now)
+        session.rescheduled.set()
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert session.attempts_sent == 2
+        await manager._async_handle_action(event)
+        assert session.snoozed
+        assert "Check the door" not in json.dumps(store.data)
+        if restart:
+            await manager.async_shutdown()
+            now += 300
+            manager = NotificationManager(hass, recorder.send, store)
+            await manager._async_ensure_loaded()
+            session = manager.acknowledgements[session.key]
+        else:
+            now += 121
+            session.rescheduled.set()
+        for _ in range(12):
+            await asyncio.sleep(0)
+        assert session.attempts_sent == 3
+        assert recorder.calls[-1][1]["message"] == (
+            "An alert you snoozed needs attention." if restart else "Check the door"
+        )
+        await manager._async_handle_action(event)
+        assert not session.snoozed
+        assert len(recorder.calls) == 4
+    finally:
+        await manager.async_shutdown()
