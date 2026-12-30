@@ -7,25 +7,16 @@ from typing import TYPE_CHECKING, Any
 
 import voluptuous as vol
 
-from .const import DEFAULT_ACK_NOTIFICATION_TAG
 from .recipients import recipient_key
 
 if TYPE_CHECKING:
     from .sessions import AcknowledgementSession, StaleAcknowledgement
 
 
-def _matches_tag(record: StaleAcknowledgement, tag: str | None) -> bool:
-    if tag:
-        return record.tag == tag
-    if record.origin:
-        return record.origin.generated_tag
-    return record.tag == DEFAULT_ACK_NOTIFICATION_TAG
-
-
 def select_alerts(
-    records: list[StaleAcknowledgement], data: dict[str, Any]
+    records: list[StaleAcknowledgement], data: dict[str, Any], current: set[str]
 ) -> list[StaleAcknowledgement]:
-    """Resolve ID or original selection without widening a stop to new arrivals."""
+    """Require identity, then match the original selection or its current members."""
     group = data.get("group_id")
     session = data.get("session_id")
     explicit = data.get("device_id")
@@ -38,22 +29,39 @@ def select_alerts(
         return [item for item in records if item.group_id == group]
     if not explicit and not dynamic:
         raise vol.Invalid("Choose recipients, a session ID or a group ID")
+    if not data.get("tag"):
+        raise vol.Invalid("Specify a tag, group ID or session ID to stop an alert")
     selection = recipient_key(data)
-    matches = [
+    return [
         item
         for item in records
-        if _matches_tag(item, data.get("tag"))
+        if item.tag == data["tag"]
         and (
             (item.origin and item.origin.selection == selection)
-            or (not dynamic and item.target.device_id in explicit)
+            or item.target.device_id in current
         )
     ]
-    if not data.get("tag") and len({item.tag for item in matches}) > 1:
-        raise vol.Invalid(
-            "Several alerts match. Use list_active_alerts and choose a tag, "
-            "session ID or group ID."
-        )
-    return matches
+
+
+def include_dependent_backups(
+    records: list[StaleAcknowledgement], selected: list[StaleAcknowledgement]
+) -> list[StaleAcknowledgement]:
+    """End escalation when the last primary is stopped."""
+    ids = {item.session_id for item in selected}
+    groups = {
+        item.group_id for item in selected if item.origin and not item.origin.backup
+    }
+    for item in records:
+        if item.session_id not in ids and item.origin and not item.origin.backup:
+            groups.discard(item.group_id)
+    return selected + [
+        item
+        for item in records
+        if item.session_id not in ids
+        and item.group_id in groups
+        and item.origin
+        and item.origin.backup
+    ]
 
 
 def _utc(timestamp: float) -> str:

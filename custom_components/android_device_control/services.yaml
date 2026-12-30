@@ -894,6 +894,9 @@ notify_until_acknowledged:
               max: 20
               mode: box
 
+stop_all_alerts:
+  fields: {}
+
 list_active_alerts:
   fields: {}
 

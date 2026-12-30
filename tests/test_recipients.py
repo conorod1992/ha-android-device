@@ -182,7 +182,9 @@ async def test_stop_matches_original_selection_without_contacting_arrivals(
         household, "notify_until_acknowledged", title="T", message="M", **selection
     )
     household.states.is_state = lambda key, _: key == "person.bob"
-    stopped = await invoke(household, "stop_notify_until_acknowledged", **selection)
+    stopped = await invoke(
+        household, "stop_notify_until_acknowledged", tag=initial["tag"], **selection
+    )
     assert [item["device_id"] for item in stopped["devices"]] == ["android"]
     assert stopped["devices"][0]["active_session_stopped"]
     assert household.services.calls[-1][2]["data"]["tag"] == initial["tag"]
@@ -209,7 +211,7 @@ async def test_generated_alert_batch_and_precise_stop(household):
         item["attempts"] == 1 and item["status"] == "repeating"
         for item in listing["alerts"]
     )
-    with pytest.raises(ServiceValidationError, match="Several alerts"):
+    with pytest.raises(ServiceValidationError, match="Specify a tag"):
         await invoke(household, stop, device_id="android")
     with pytest.raises(ServiceValidationError, match="alone"):
         await invoke(household, stop, group_id=water["group_id"], tag=parcel["tag"])
@@ -220,9 +222,9 @@ async def test_generated_alert_batch_and_precise_stop(household):
     assert listing["count"] == 1
     assert listing["alerts"][0]["tag"] == water["tag"]
     assert listing["alerts"][0]["device_id"] == "tablet"
-    assert (await invoke(household, stop, device_id="tablet"))["devices"][0][
-        "active_session_stopped"
-    ]
+    assert (await invoke(household, stop, device_id="tablet", tag=water["tag"]))[
+        "devices"
+    ][0]["active_session_stopped"]
 
 
 async def test_old_id_cannot_stop_explicit_same_tag_replacement(household):
@@ -263,7 +265,9 @@ async def test_stop_matches_snapshot_after_reload_without_persisting_person(
     listing = await invoke(household, "list_active_alerts")
     assert listing["count"] == 1
     assert listing["alerts"][0]["status"] == ("repeating" if resume else "retained")
-    stopped = await invoke(household, "stop_notify_until_acknowledged", **selection)
+    stopped = await invoke(
+        household, "stop_notify_until_acknowledged", tag=initial["tag"], **selection
+    )
     assert stopped["devices"][0]["session_id"] == initial["devices"][0]["session_id"]
     assert household.services.calls[-1][2]["message"] == "clear_notification"
     assert not (await invoke(household, "list_active_alerts"))["alerts"]
@@ -295,7 +299,9 @@ async def test_select_backup_person_and_stop_all_original_recipients(
     }
     assert household.services.calls[-1][2]["data"]["channel"] == "Loud"
     household.states.is_state = lambda *_: False
-    stopped = await invoke(household, "stop_notify_until_acknowledged", home_only=True)
+    stopped = await invoke(
+        household, "stop_notify_until_acknowledged", home_only=True, tag=action["tag"]
+    )
     assert len(stopped["devices"]) == 2
     assert not manager.acknowledgements
 
@@ -365,7 +371,11 @@ async def test_stop_prevents_backup_joining_while_waiting_for_a_reminder(
     household, monkeypatch, by_group_id
 ):
     action, manager, first = await start_backup_alert(household, home_only=True)
-    selection = {"group_id": action["group_id"]} if by_group_id else {"home_only": True}
+    selection = (
+        {"group_id": action["group_id"]}
+        if by_group_id
+        else {"home_only": True, "tag": action["tag"]}
+    )
     async with manager._ack_locks.get(first.key):
         # The repeat is already queued on the lock when Stop takes its snapshot.
         await advance(manager, monkeypatch, first.created_at + 61)
@@ -430,3 +440,91 @@ async def test_cancelled_stops_do_not_disable_escalation(household, monkeypatch)
     await advance(manager, monkeypatch, first.created_at + 61)
     active = await invoke(household, "list_active_alerts")
     assert {item["device_id"] for item in active["alerts"]} == {"android", "tablet"}
+
+
+@pytest.mark.parametrize(
+    ("start", "stop", "remaining"),
+    [
+        (
+            {"person_entity_id": ["person.alice", "person.bob"]},
+            {"person_entity_id": "person.alice"},
+            ["tablet"],
+        ),
+        ({"device_id": "android"}, {"person_entity_id": "person.alice"}, []),
+        (
+            {"person_entity_id": "person.alice"},
+            {"person_entity_id": ["person.alice", "person.bob"]},
+            [],
+        ),
+        (
+            {"device_id": ["android", "tablet"]},
+            {"device_id": ["android", "tablet"], "person_entity_id": "person.alice"},
+            [],
+        ),
+        ({"device_id": "android"}, {"area_id": "kitchen"}, []),
+    ],
+)
+async def test_tagged_stop_resolves_overlapping_selections(
+    household, start, stop, remaining
+):
+    await invoke(
+        household,
+        "notify_until_acknowledged",
+        **start,
+        title="T",
+        message="M",
+        tag="leak",
+    )
+    await invoke(household, "stop_notify_until_acknowledged", **stop, tag="leak")
+    assert [
+        r["device_id"]
+        for r in (await invoke(household, "list_active_alerts"))["alerts"]
+    ] == remaining
+
+
+async def test_plain_stop_cannot_cancel_other_alert(household):
+    alert = await invoke(
+        household,
+        "notify_until_acknowledged",
+        device_id="android",
+        title="T",
+        message="M",
+    )
+    with pytest.raises(ServiceValidationError, match="Specify a tag"):
+        await invoke(household, "stop_notify_until_acknowledged", device_id="android")
+    assert (await invoke(household, "list_active_alerts"))["alerts"][0][
+        "group_id"
+    ] == alert["group_id"]
+    await invoke(household, "stop_all_alerts")
+    assert not (await invoke(household, "list_active_alerts"))["alerts"]
+
+
+@pytest.mark.parametrize("replace_old", [False, True])
+async def test_stop_or_replace_removes_active_backup(
+    household, monkeypatch, replace_old
+):
+    opts = {
+        "person_entity_id": "person.alice",
+        "tag": "door",
+        "title": "T",
+        "backup_device_id": "tablet",
+        "backup_after": 1,
+        "max_attempts": 4,
+        "repeat_interval": 60,
+    }
+    await invoke(household, "notify_until_acknowledged", message="first", **opts)
+    manager = household.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
+    first = manager.acknowledgements["android", "door"]
+    await advance(manager, monkeypatch, first.created_at + 61)
+    assert len(manager.acknowledgements) == 2
+    if replace_old:
+        await invoke(household, "notify_until_acknowledged", message="second", **opts)
+    else:
+        await invoke(
+            household, "stop_notify_until_acknowledged", device_id="android", tag="door"
+        )
+    await asyncio.gather(*manager._requests)
+    assert all(x.options.message != "first" for x in manager.acknowledgements.values())
+    if replace_old:
+        await advance(manager, monkeypatch, first.created_at + 122)
+        assert manager.acknowledgements["tablet", "door"].options.message == "second"

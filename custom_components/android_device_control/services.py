@@ -6,6 +6,7 @@ import asyncio
 import logging
 import re
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from datetime import timedelta
 from functools import partial
 from math import ceil
@@ -18,7 +19,7 @@ from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 
-from .alert_index import describe_alert, select_alerts
+from .alert_index import describe_alert, include_dependent_backups, select_alerts
 from .apps import packages_for, resolve_app
 from .audio import active_media_package, volume_level
 from .commands import (
@@ -839,30 +840,23 @@ async def _async_list_active_alerts(
 async def _async_stop_notify_until_acknowledged(
     hass: HomeAssistant, call: ServiceCall
 ) -> dict[str, Any]:
-    """Stop only original recipients, even after their presence has changed."""
+    """Stop a precise alert, preserving the original presence snapshot."""
     data = dict(call.data)
     manager = get_notification_manager(hass, partial(_async_send, hass))
-    records = select_alerts(await manager.async_alert_records(), data)
+    records = await manager.async_alert_records()
+    if call.service != SERVICE_STOP_ALL_ALERTS:
+        current = set()
+        if data.get("tag"):
+            # Registry entries may be gone. Still check the original selection.
+            with suppress(vol.Invalid):
+                current.update(notification_recipients(hass, dict(data)))
+        records = include_dependent_backups(
+            records, select_alerts(records, data, current)
+        )
     stops = [(item.target, item.tag, item.session_id) for item in records]
-    failures = []
-    # Preserve the explicit device/tag clear for old alerts whose metadata
-    # has aged out. Never apply this fallback to dynamic recipients or IDs.
-    if (
-        data.get("device_id")
-        and data.get("tag")
-        and not any(data.get(k) for k in ("person_entity_id", "area_id", "home_only"))
-    ):
-        matched = {item.target.device_id for item in records}
-        missing = [key for key in data["device_id"] if key not in matched]
-        if missing:
-            targets, failures = _resolve_targets_independently(
-                hass, missing, diagnostic=bool(records)
-            )
-            stops.extend((target, data["tag"], None) for target in targets)
     stopped = await manager.async_stop_alerts(stops)
     return {
-        "devices": failures
-        + [
+        "devices": [
             {
                 "device_id": target.device_id,
                 "device_name": target.device_name,
@@ -1322,6 +1316,13 @@ def _register_notification_services(hass: HomeAssistant) -> None:
         partial(_async_list_active_alerts, hass),
         schema=vol.Schema({}, extra=vol.PREVENT_EXTRA),
         supports_response=SupportsResponse.ONLY,
+    )
+    _register_action(
+        hass,
+        SERVICE_STOP_ALL_ALERTS,
+        partial(_async_stop_notify_until_acknowledged, hass),
+        schema=vol.Schema({}, extra=vol.PREVENT_EXTRA),
+        supports_response=SupportsResponse.OPTIONAL,
     )
     _register_action(
         hass,

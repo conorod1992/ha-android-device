@@ -29,6 +29,7 @@ from .const import (
     EVENT_MOBILE_APP_NOTIFICATION_RECEIVED,
     EVENT_NOTIFICATION_ACKNOWLEDGED,
     EVENT_NOTIFICATION_ACTION,
+    EVENT_NOTIFICATION_ENDED,
     EVENT_NOTIFICATION_EXPIRED,
     EVENT_NOTIFICATION_RECEIVED,
     EVENT_NOTIFICATION_SNOOZED,
@@ -652,12 +653,17 @@ class NotificationManager:
             ensure_running(self._closing)
             await self._async_dispatch_prompt_or_display(target, body, prompt)
             ensure_running(self._closing)
-            changed = self._forget_late_actions(key)
+            reason = (
+                "stopped" if body["message"] == "clear_notification" else "replaced"
+            )
+            changed = self._forget_late_actions(key, reason)
             if self._retire_prompts(key) or changed:
                 await self._async_save()
             # A deliberately reused tag must not be overwritten on the next repeat.
             if alert := self.acknowledgements.get(key):
-                await self._async_stop_acknowledgement_locked(alert, clear=False)
+                await self._async_stop_acknowledgement_locked(
+                    alert, clear=False, reason=reason
+                )
 
     async def _async_dispatch_prompt_or_display(
         self, target: AndroidTarget, body: dict[str, Any], prompt: PromptSession | None
@@ -836,9 +842,10 @@ class NotificationManager:
             # Commit the dispatched token before yielding to task retirement
             # or storage. Caller cancellation must not leave the old,
             # stopped session owning the replacement's notification.
-            self._forget_late_actions(key)
+            self._forget_late_actions(key, "replaced")
             self._retire_prompts(key)
             self.acknowledgements[key] = session
+            self._report_replacement(old)
             if options.group and options.group.winner:
                 await self._async_stop_acknowledgement_locked(session, clear=True)
             else:
@@ -848,11 +855,49 @@ class NotificationManager:
                 await asyncio.gather(old.task, return_exceptions=True)
         return session
 
-    def _forget_late_actions(self, key: tuple[str, str]) -> bool:
+    def _report_replacement(self, old: AcknowledgementSession | None) -> None:
+        if old:
+            self._ended(StaleAcknowledgement.from_session(old), "replaced")
+
+    def _ended(self, record: StaleAcknowledgement, reason: str) -> None:
+        """Report retirement separately from acknowledgement and expiry."""
+        self.hass.bus.async_fire(
+            EVENT_NOTIFICATION_ENDED,
+            {
+                "device_id": record.target.device_id,
+                "tag": record.tag,
+                "session_id": record.session_id,
+                "group_id": record.group_id,
+                "attempts": record.attempts_sent,
+                "reason": reason,
+            },
+            context=DISPATCH_CONTEXT.get(),
+        )
+        group = record.group
+        if (
+            group
+            and group.backup_started
+            and record.origin
+            and not record.origin.backup
+            and not any(
+                s.options.group is group and not s.options.origin.backup
+                for s in self.acknowledgements.values()
+                if s.options.origin
+            )
+            and group.claim(reason)
+        ):
+            # Never acquire a second device lock while holding the primary's.
+            self._background(self._async_finish_alert_group(group, reason))
+
+    def _forget_late_actions(
+        self, key: tuple[str, str], reason: str | None = None
+    ) -> bool:
         changed = False
         for token, stale in tuple(self.stale_acknowledgements.items()):
             if stale.key == key:
                 del self.stale_acknowledgements[token]
+                if reason:
+                    self._ended(stale, reason)
                 changed = True
         return changed
 
@@ -915,7 +960,7 @@ class NotificationManager:
                 if session_id and session.session_id != session_id:
                     return False
                 return await self._async_stop_acknowledgement_locked(
-                    session, clear=True
+                    session, clear=True, reason="stopped"
                 )
             if session_id and not any(
                 item.key == (target.device_id, tag) and item.session_id == session_id
@@ -927,7 +972,7 @@ class NotificationManager:
                 for item in self.prompts.values()
             ):
                 return False
-            if self._forget_late_actions((target.device_id, tag)):
+            if self._forget_late_actions((target.device_id, tag), "stopped"):
                 await self._async_save()
             await self._clear(target, tag)
             return False
@@ -1482,7 +1527,9 @@ class NotificationManager:
             context=DISPATCH_CONTEXT.get(),
         )
 
-    async def _async_finish_alert_group(self, group: ResponseGroup) -> None:
+    async def _async_finish_alert_group(
+        self, group: ResponseGroup, reason: str | None = None
+    ) -> None:
         """Clear siblings outside the winner lock. Recheck ownership under each lock."""
         siblings = [
             session
@@ -1490,7 +1537,10 @@ class NotificationManager:
             if session.options.group is group
         ]
         await asyncio.gather(
-            *(self._async_stop_acknowledgement(s, clear=True) for s in siblings)
+            *(
+                self._async_stop_acknowledgement(s, clear=True, reason=reason)
+                for s in siblings
+            )
         )
         for token, late in tuple(self.stale_acknowledgements.items()):
             if late.group is not group:
@@ -1500,6 +1550,8 @@ class NotificationManager:
                     not self._closing
                     and self.stale_acknowledgements.pop(token, None) is late
                 ):
+                    if reason:
+                        self._ended(late, reason)
                     await self._clear(late.target, late.tag)
         await self._async_save()
 
@@ -1508,10 +1560,11 @@ class NotificationManager:
         session: AcknowledgementSession,
         *,
         clear: bool,
+        reason: str | None = None,
     ) -> bool:
         async with self._ack_locks.get(session.key):
             return await self._async_stop_acknowledgement_locked(
-                session, clear=clear and not self._closing
+                session, clear=clear and not self._closing, reason=reason
             )
 
     async def _async_stop_acknowledgement_locked(
@@ -1519,12 +1572,15 @@ class NotificationManager:
         session: AcknowledgementSession,
         *,
         clear: bool,
+        reason: str | None = None,
     ) -> bool:
         """Clear only while this session still owns its target and tag."""
         if self.acknowledgements.get(session.key) is not session:
             return False
         session.stop_event.set()
         self._remove_acknowledgement_if_current(session)
+        if reason:
+            self._ended(StaleAcknowledgement.from_session(session), reason)
         # A reload can start while the phone's clear is in flight. Commit
         # retirement first so the next manager cannot resume an answered alert.
         try:

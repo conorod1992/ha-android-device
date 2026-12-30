@@ -64,6 +64,9 @@ class FakeBus:
         self.listeners.append(item)
         return lambda: self.listeners.remove(item) if item in self.listeners else None
 
+    def async_fire(self, event_type, data, *, context=None):
+        self.last_event = (event_type, data)
+
     def async_listen_once(self, event_type, listener):
         return self.async_listen(event_type, listener)
 
