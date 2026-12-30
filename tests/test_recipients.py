@@ -577,3 +577,22 @@ async def test_immediate_fallback(household, monkeypatch, failure):
     assert result["devices"][-1]["dispatched"]
     assert (await invoke(household, "list_active_alerts"))["alerts"][0]["backup"]
     assert len((await invoke(household, "stop_all_alerts"))["devices"]) == 1
+
+
+async def test_tagged_fallback_replacement_then_primary_recovery(household):
+    opts = {
+        "home_only": True,
+        "tag": "door",
+        "title": "Test",
+        "backup_device_id": "tablet",
+    }
+    manager = household.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
+    original = household.states.is_state
+    household.states.is_state = lambda *_: False
+    for message in ("first", "updated"):
+        await invoke(household, "notify_until_acknowledged", message=message, **opts)
+        assert manager.acknowledgements["tablet", "door"].options.message == message
+    household.states.is_state = original
+    await invoke(household, "notify_until_acknowledged", message="recovered", **opts)
+    await asyncio.gather(*manager._requests)
+    assert list(manager.acknowledgements) == [("android", "door")]

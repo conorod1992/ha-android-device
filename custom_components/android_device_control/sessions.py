@@ -115,6 +115,19 @@ class AlertOrigin:
     selection: str
     generated_tag: bool
     backup: bool = False
+    immediate: bool = False
+
+    def replaces_fallback(self, prior: AlertOrigin | None) -> bool:
+        """Match a prior fallback only within the same explicit selection."""
+        return bool(
+            prior
+            and prior.immediate
+            and prior.backup
+            and not prior.generated_tag
+            and not self.generated_tag
+            and prior.selection == self.selection
+            and prior.group_id != self.group_id
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -493,6 +506,7 @@ def restore_acknowledgement(
             selection=_string(origin, "selection"),
             generated_tag=origin.get("generated_tag") is True,
             backup=origin.get("backup") is True,
+            immediate=origin.get("immediate") is True,
         )
         if isinstance(origin, dict)
         else None,

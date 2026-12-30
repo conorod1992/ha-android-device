@@ -96,6 +96,7 @@ from .notification_payloads import (
 )
 from .notifications import (
     AcknowledgementOptions,
+    NotificationManager,
     async_remove_notification_manager,
     get_notification_manager,
 )
@@ -764,12 +765,11 @@ def _validate_alert_options(data: dict[str, Any]) -> None:
 
 
 async def _dispatch_alerts(
-    hass: HomeAssistant,
+    manager: NotificationManager,
     targets: list[AndroidTarget] | tuple[AndroidTarget, ...],
     options: AcknowledgementOptions,
     devices: list[dict[str, Any]],
 ) -> None:
-    manager = get_notification_manager(hass, partial(_async_send, hass))
     results = await asyncio.gather(
         *(manager.async_start_acknowledgement(target, options) for target in targets),
         return_exceptions=True,
@@ -853,17 +853,18 @@ async def _async_notify_until_acknowledged(
         repeat_interval=data["repeat_interval"].total_seconds(),
         max_attempts=data["max_attempts"],
     )
-    await _dispatch_alerts(hass, targets, options, devices)
+    manager = get_notification_manager(hass, partial(_async_send, hass))
+    await _dispatch_alerts(manager, targets, options, devices)
     fallback = not any(item["dispatched"] for item in devices)
     if fallback and backups:
         fallback_options = replace(
             options,
-            origin=replace(origin, backup=True),
+            origin=replace(origin, backup=True, immediate=True),
             backup_targets=(),
             backup_after=0,
             escalation_speech=False,
         )
-        await _dispatch_alerts(hass, backups, fallback_options, devices)
+        await _dispatch_alerts(manager, backups, fallback_options, devices)
     if not any(item["dispatched"] or item.get("retry_scheduled") for item in devices):
         if not devices:
             raise HomeAssistantError("No primary or backup recipient is available")

@@ -770,13 +770,19 @@ class NotificationManager:
         options: AcknowledgementOptions,
         started_at: float | None,
     ) -> bool:
-        """Allow only an older retained backup from the same explicit selection."""
-        if key in self.acknowledgements or any(
+        """Protect unrelated owners when a delayed or immediate backup joins."""
+        origin = options.origin
+        if prior := self.acknowledgements.get(key):
+            return not (
+                origin
+                and origin.immediate
+                and origin.replaces_fallback(prior.options.origin)
+            )
+        if any(
             (item.target.device_id, item.display_tag) == key
             for item in self.prompts.values()
         ):
             return True
-        origin = options.origin
         return any(
             item.key == key
             and not (
@@ -826,6 +832,7 @@ class NotificationManager:
             if (
                 not options.origin
                 or not options.origin.backup
+                or session.key in self.acknowledgements
                 or session.next_slot >= options.max_attempts
                 or any(
                     item.key == session.key
@@ -905,7 +912,7 @@ class NotificationManager:
             self._forget_late_actions(key, "replaced")
             self._retire_prompts(key)
             self.acknowledgements[key] = session
-            self._report_replacement(old)
+            self._report_replacement(old, session)
             if options.group and options.group.winner:
                 await self._async_stop_acknowledgement_locked(session, clear=True)
             else:
@@ -915,9 +922,37 @@ class NotificationManager:
                 await asyncio.gather(old.task, return_exceptions=True)
         return session
 
-    def _report_replacement(self, old: AcknowledgementSession | None) -> None:
+    def _report_replacement(
+        self, old: AcknowledgementSession | None, new: AcknowledgementSession
+    ) -> None:
         if old:
             self._ended(StaleAcknowledgement.from_session(old), "replaced")
+        origin = new.options.origin
+        if (
+            not origin
+            or origin.generated_tag
+            or (origin.backup and not origin.immediate)
+        ):
+            return
+        # A previous call may have reached backups alone. There is then no
+        # primary on this phone whose retirement could clear the old group.
+        records = [
+            StaleAcknowledgement.from_session(s) for s in self.acknowledgements.values()
+        ]
+        records.extend(self.stale_acknowledgements.values())
+        if old:
+            records.append(StaleAcknowledgement.from_session(old))
+        for prior in records:
+            if (
+                prior.tag == new.options.tag
+                and prior.created_at <= new.created_at
+                and origin.replaces_fallback(prior.origin)
+                and prior.group
+                and prior.group.claim("replaced")
+            ):
+                self._background(
+                    self._async_finish_alert_group(prior.group, "replaced")
+                )
 
     def _ended(self, record: StaleAcknowledgement, reason: str) -> None:
         """Report retirement separately from acknowledgement and expiry."""
