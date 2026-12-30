@@ -138,7 +138,8 @@ async def test_official_cloud_transform_round_trip(monkeypatch):
         clear,
         custom,
     ) = await _transform(recorder)
-    _check_delivery(alert,clear,custom,urgent,reply,wake,torch,control,speech)
+    _check_delivery(alert, clear, custom, urgent, reply)
+    _check_commands(wake, torch, control, speech)
     for result in (urgent, reply):
         data = result["data"]
         assert NOTIFICATION_CONFIRMATION_KEY not in data
@@ -200,14 +201,17 @@ async def test_cloud_receipts_cannot_cross_sessions_or_devices():
     assert list(manager.confirmations) == [one.session_id]
 
 
-def _check_delivery(alert,clear,custom,urgent,reply,wake,torch,control,speech):
+def _check_delivery(alert, clear, custom, urgent, reply):
     assert alert["data"]["action_2_title"] == "Remind me in 10 min"
     assert alert["android"] == {"ttl": 300_000, "priority": "high"}
     assert clear["android"] == {"ttl": 86_400_000, "priority": "high"}
     assert custom["android"] == {"ttl": 120_000, "priority": "high"}
     assert urgent["android"] == {"ttl": 3_600_000, "priority": "high"}
+    assert 590_000 < reply["android"]["ttl"] <= 600_000
+    assert reply["data"]["action_1_behavior"] == "textInput"
+
+
+def _check_commands(wake, torch, control, speech):
     for result in (wake, torch, control, speech):
         assert result["android"] == {"ttl": 1, "priority": "high"}
     assert "command" not in wake["data"]
-    assert 590_000 < reply["android"]["ttl"] <= 600_000
-    assert reply["data"]["action_1_behavior"] == "textInput"
