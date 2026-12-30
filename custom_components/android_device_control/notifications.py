@@ -860,6 +860,24 @@ class NotificationManager:
                 session.target.device_name,
             )
 
+    def _retain_uncertain_send(self, session: AcknowledgementSession) -> None:
+        """Accept a possible tap without repeating a cancelled script's message."""
+        key = session.key
+        # Cancellation gives no delivery result. Never supersede a confirmed
+        # owner or recreate a group already answered while sending.
+        if (
+            key in self.acknowledgements
+            or (session.options.group and session.options.group.winner)
+            or any(item.key == key for item in self.stale_acknowledgements.values())
+            or any(
+                (p.target.device_id, p.display_tag) == key
+                for p in self.prompts.values()
+            )
+        ):
+            return
+        session.attempts_sent = 1
+        self._retain_button(StaleAcknowledgement.from_session(session))
+
     async def _dispatch_pending(
         self, session: AcknowledgementSession, started_at: float | None
     ) -> None:
@@ -871,11 +889,13 @@ class NotificationManager:
             sending = True
             await self._send_initial_alert(session)
         except (Exception, asyncio.CancelledError) as err:
-            if not (
-                sending and self._closing and isinstance(err, asyncio.CancelledError)
-            ):
-                self._pending_acknowledgements.pop(session.action_token, None)
-                await self._async_save()
+            if sending and isinstance(err, asyncio.CancelledError):
+                if self._closing:
+                    # The pending journal is part of the reload snapshot.
+                    raise
+                self._retain_uncertain_send(session)
+            self._pending_acknowledgements.pop(session.action_token, None)
+            await self._async_save()
             raise
         # A send that finished during unload already owns the phone's
         # button. Keep it in the journal until the handover drains it.
@@ -1384,15 +1404,18 @@ class NotificationManager:
             context=DISPATCH_CONTEXT.get(),
         )
 
+    def _retain_button(self, late: StaleAcknowledgement) -> None:
+        self.stale_acknowledgements[late.action_token] = late
+        while len(self.stale_acknowledgements) > MAX_PERSISTED_ACKNOWLEDGEMENTS:
+            self.stale_acknowledgements.pop(next(iter(self.stale_acknowledgements)))
+
     async def _async_expire_locked(self, session: AcknowledgementSession) -> None:
         """Stop repeating while keeping the final button actionable by default."""
         late = StaleAcknowledgement.from_session(session)
         session.stop_event.set()
         self._remove_acknowledgement_if_current(session)
         if not session.options.clear_on_expiry:
-            self.stale_acknowledgements[late.action_token] = late
-            while len(self.stale_acknowledgements) > MAX_PERSISTED_ACKNOWLEDGEMENTS:
-                self.stale_acknowledgements.pop(next(iter(self.stale_acknowledgements)))
+            self._retain_button(late)
         await self._async_save()
         reason = (
             "attempts_exhausted"

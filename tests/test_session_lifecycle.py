@@ -817,3 +817,44 @@ async def test_known_dispatch_failure_rolls_back_persisted_replacement(resources
         old.session_id
     ]
     assert manager.acknowledgements[old.key] is old
+
+
+@pytest.mark.parametrize("existing", [False, True])
+async def test_cancelled_send_keeps_one_usable_owner_across_restart(
+    resources, existing
+):
+    managers, gates = resources
+    store, hass, recorder = FakeStore(), FakeHass(), Recorder()
+    gate = Gate()
+    gates.append(gate)
+
+    async def send(target, body):
+        await recorder.send(target, body)
+        if body["message"] == "new":
+            await gate.pause()
+
+    manager = NotificationManager(hass, send, store)
+    managers.append(manager)
+    if existing:
+        await manager.async_start_acknowledgement(PHONE, ack_options(message="old"))
+    task = asyncio.create_task(
+        manager.async_start_acknowledgement(
+            PHONE, ack_options(message="new", resume_after_restart=True)
+        )
+    )
+    await gate.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not manager._pending_acknowledgements
+    assert len(store.data["acknowledgements"]) == 1
+    assert "new" not in json.dumps(store.data)
+    await manager.async_shutdown()
+    restored = NotificationManager(hass, recorder.send, store)
+    managers.append(restored)
+    await restored._async_ensure_loaded()
+    assert not restored.acknowledgements
+    token = recorder.calls[0][1]["data"]["actions"][0]["action"]
+    await restored._async_handle_action(SimpleNamespace(data={"action": token}))
+    assert not restored.stale_acknowledgements
+    assert recorder.calls[-1][1]["message"] == "clear_notification"

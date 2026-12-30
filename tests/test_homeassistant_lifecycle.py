@@ -10,6 +10,8 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.script import Script
 from homeassistant.helpers.storage import Store
 
 from custom_components.android_device_control import (
@@ -1003,3 +1005,47 @@ async def test_reload_preserves_inflight_alert_owner(server, prior):
     assert {s.options.tag for s in new.acknowledgements.values()} == (
         {"other"} if prior == "other" else set()
     )
+
+
+async def test_restart_script_preserves_first_delivered_button(server):
+    hass, calls = server
+    await async_setup_entry(hass, entry())
+    manager = hass.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold_first(call):
+        calls.append(call)
+        if len(calls) == 1:
+            entered.set()
+            await release.wait()
+
+    hass.services.async_register("notify", PHONE.notify_service, hold_first)
+    action = {
+        "action": f"{DOMAIN}.notify_until_acknowledged",
+        "data": {"device_id": "phone", "title": "Test", "message": "Water"},
+    }
+    script = Script(
+        hass, cv.SCRIPT_SCHEMA([action]), "Alert", DOMAIN, script_mode="restart"
+    )
+    async with asyncio.timeout(5):
+        first = asyncio.create_task(script.async_run({}, Context()))
+        try:
+            await entered.wait()
+            await script.async_run({}, Context())
+        finally:
+            release.set()
+        (outcome,) = await asyncio.gather(first, return_exceptions=True)
+        assert not isinstance(outcome, Exception)
+    assert len(calls) == 2
+    fired = []
+    remove = hass.bus.async_listen(EVENT_NOTIFICATION_ACKNOWLEDGED, fired.append)
+    for call in calls[:2]:
+        token = call.data["data"]["actions"][0]["action"]
+        await manager._async_handle_action(SimpleNamespace(data={"action": token}))
+    await hass.async_block_till_done()
+    remove()
+    assert [event.data["tag"] for event in fired] == [
+        c.data["data"]["tag"] for c in calls[:2]
+    ]
+    assert not manager._pending_acknowledgements
