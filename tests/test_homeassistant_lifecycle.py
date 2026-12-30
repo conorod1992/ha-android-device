@@ -952,3 +952,54 @@ async def test_media_package_resolves_per_phone_without_guessing(
         blocking=True,
     )
     assert calls[-1].data["data"]["media_package_name"] == "com.spotify.music"
+
+
+@pytest.mark.parametrize("prior", [None, "other", "flight"])
+async def test_reload_preserves_inflight_alert_owner(server, prior):
+    hass, calls = server
+    config = entry()
+    await async_setup_entry(hass, config)
+    manager = hass.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
+
+    async def send(tag):
+        await hass.services.async_call(
+            DOMAIN,
+            "notify_until_acknowledged",
+            {"device_id": "phone", "tag": tag, "title": "Test", "message": "Water"},
+            blocking=True,
+        )
+
+    if prior:
+        await send(prior)
+    entered, release, closing = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    manager._unsubscribers.append(closing.set)
+
+    async def hold(call):
+        calls.append(call)
+        entered.set()
+        await release.wait()
+
+    hass.services.async_register("notify", PHONE.notify_service, hold)
+    task = asyncio.create_task(send("flight"))
+    async with asyncio.timeout(4):
+        await entered.wait()
+        token = calls[-1].data["data"]["actions"][0]["action"]
+        unloading = asyncio.create_task(async_unload_entry(hass, config))
+        await closing.wait()
+        release.set()
+        with pytest.raises(HomeAssistantError):
+            await task
+        assert await unloading
+    await async_setup_entry(hass, config)
+    new = hass.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
+    await new._async_ensure_loaded()
+    events = []
+    unsub = hass.bus.async_listen(EVENT_NOTIFICATION_ACKNOWLEDGED, events.append)
+    for _ in range(2):
+        await new._async_handle_action(SimpleNamespace(data={"action": token}))
+    await hass.async_block_till_done()
+    unsub()
+    assert [event.data["tag"] for event in events] == ["flight"]
+    assert {s.options.tag for s in new.acknowledgements.values()} == (
+        {"other"} if prior == "other" else set()
+    )

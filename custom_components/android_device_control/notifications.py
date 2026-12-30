@@ -847,6 +847,28 @@ class NotificationManager:
                 session.target.device_name,
             )
 
+    async def _dispatch_pending(
+        self, session: AcknowledgementSession, started_at: float | None
+    ) -> None:
+        """Keep uncertain deliveries in the reload journal until locks drain."""
+        sending = False
+        try:
+            await self._async_save()
+            self._ensure_alert_open(session.options, started_at)
+            sending = True
+            await self._send_initial_alert(session)
+        except (Exception, asyncio.CancelledError) as err:
+            if not (
+                sending and self._closing and isinstance(err, asyncio.CancelledError)
+            ):
+                self._pending_acknowledgements.pop(session.action_token, None)
+                await self._async_save()
+            raise
+        # A send that finished during unload already owns the phone's
+        # button. Keep it in the journal until the handover drains it.
+        ensure_running(self._closing)
+        self._pending_acknowledgements.pop(session.action_token, None)
+
     async def async_start_acknowledgement(
         self,
         target: AndroidTarget,
@@ -892,16 +914,7 @@ class NotificationManager:
             # in one snapshot. A restart must never dispatch both.
             if started_at is not None and options.group and options.group.backup_plan:
                 options.group.backup_plan.pending.discard(target.device_id)
-            try:
-                await self._async_save()
-                self._ensure_alert_open(options, started_at)
-                await self._send_initial_alert(session)
-                ensure_running(self._closing)
-            except (Exception, asyncio.CancelledError):
-                self._pending_acknowledgements.pop(session.action_token, None)
-                await self._async_save()
-                raise
-            self._pending_acknowledgements.pop(session.action_token, None)
+            await self._dispatch_pending(session, started_at)
             session.attempts_sent = 1
             if old is not None:
                 old.stop_event.set()
@@ -1098,7 +1111,7 @@ class NotificationManager:
             async with lock:
                 pass
         await self._cancel_repeat_tasks()
-        if reload_key and self._loaded and self.acknowledgements:
+        if reload_key and self._loaded:
             self._handover(reload_key)
         self.acknowledgements.clear()
         self._pending_acknowledgements.clear()
@@ -1118,6 +1131,8 @@ class NotificationManager:
 
     def _handover(self, key: str) -> None:
         """Bridge a config-entry reload without writing private content to disk."""
+        # Merge pending sends with live owners under the same rules as disk
+        # storage. Re-reading retired disk rows could resurrect stopped alerts.
         snapshot = self._saved_alerts(in_memory=True)
         self.hass.data[key] = snapshot
 
