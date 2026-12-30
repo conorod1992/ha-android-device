@@ -140,6 +140,15 @@ def _record_dispatch(
             delivery.update(received=None, error=str(error) or "Cancelled")
 
 
+class PrimaryDispatchError(HomeAssistantError):
+    """Preserve a failed first attempt until a backup takes ownership."""
+
+    def __init__(self, session: AcknowledgementSession, reason: Exception) -> None:
+        """Keep the original schedule for bounded retries."""
+        super().__init__(str(reason))
+        self.session = session
+
+
 class NotificationManager:
     """Own one Companion action listener and all friendly notification state."""
 
@@ -832,6 +841,8 @@ class NotificationManager:
             await self._send_acknowledgement_attempt(session)
         except Exception as err:
             options = session.options
+            if options.backup_targets and not session.target.wear_os:
+                raise PrimaryDispatchError(session, err) from err
             if (
                 not options.origin
                 or not options.origin.backup
@@ -938,6 +949,62 @@ class NotificationManager:
                 await asyncio.gather(old.task, return_exceptions=True)
         return session
 
+    async def async_retry_primary(self, session: AcknowledgementSession) -> bool:
+        """Rejoin a live fallback at the next original slot, without a second send."""
+        group = session.options.group
+        async with self._ack_locks.get(session.key):
+            if (
+                self._closing
+                or not group
+                or group.winner
+                or not any(
+                    owner.options.group is group and not owner.stop_requests
+                    for owner in self.acknowledgements.values()
+                )
+            ):
+                return False
+            if not self._retry_slot_available(session):
+                return False
+            old = self.acknowledgements.get(session.key)
+            if old:
+                old.stop_event.set()
+                if old.task:
+                    old.task.cancel()
+            session.attempts_sent = 1
+            session.available_snoozes.clear()
+            session.options = replace(
+                session.options, backup_targets=(), backup_after=0
+            )
+            self._forget_late_actions(session.key, "replaced")
+            self.acknowledgements[session.key] = session
+            self._report_replacement(old, session)
+            self._schedule_alert(session)
+            await self._async_save()
+            return True
+
+    def _retry_slot_available(self, session: AcknowledgementSession) -> bool:
+        """Never displace another automation or a newer delivery."""
+        key = session.key
+        if any(
+            (p.target.device_id, p.display_tag) == key for p in self.prompts.values()
+        ):
+            return False
+        if key in self.acknowledgements:
+            owners = [StaleAcknowledgement.from_session(self.acknowledgements[key])]
+        else:
+            occupied = self.acknowledgements.keys() | {
+                s.key for s in self._pending_acknowledgements.values()
+            }
+            if len(occupied) >= MAX_PERSISTED_ACKNOWLEDGEMENTS:
+                return False
+            owners = [s for s in self.stale_acknowledgements.values() if s.key == key]
+        return all(
+            s.created_at <= session.created_at
+            and s.group
+            and s.group.winner == "replaced"
+            for s in owners
+        )
+
     def _report_replacement(
         self, old: AcknowledgementSession | None, new: AcknowledgementSession
     ) -> None:
@@ -994,6 +1061,10 @@ class NotificationManager:
                 s.options.group is group and not s.options.origin.backup
                 for s in self.acknowledgements.values()
                 if s.options.origin
+            )
+            and not any(
+                late.group is group and late.origin and not late.origin.backup
+                for late in self.stale_acknowledgements.values()
             )
             and group.claim(reason)
         ):

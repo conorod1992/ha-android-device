@@ -533,7 +533,7 @@ async def test_stop_or_replace_removes_active_backup(
 @pytest.mark.parametrize(
     "failure", ["away", "missing", "offline", "unloaded", "unknown", "unlinked"]
 )
-async def test_immediate_fallback(household, monkeypatch, failure):
+async def test_immediate_fallback(household, monkeypatch, failure, caplog):
     selection = {"device_id": "android"}
     manager = household.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
     sent = []
@@ -573,10 +573,21 @@ async def test_immediate_fallback(household, monkeypatch, failure):
         **selection,
     )
     assert result["escalated"]
+    assert result["escalation_reason"] == {
+        "missing": "unlinked",
+        "unlinked": "unlinked",
+        "unloaded": "unavailable",
+        "offline": "dispatch_failed",
+    }.get(failure, "no_recipients")
+    assert ("Trying configured backups" in caplog.text) == (
+        failure in ("missing", "unlinked", "unloaded")
+    )
     assert sent == ["tablet"]
     assert result["devices"][-1]["dispatched"]
     assert (await invoke(household, "list_active_alerts"))["alerts"][0]["backup"]
-    assert len((await invoke(household, "stop_all_alerts"))["devices"]) == 1
+    assert len((await invoke(household, "stop_all_alerts"))["devices"]) == (
+        2 if failure == "offline" else 1
+    )
 
 
 async def test_tagged_fallback_replacement_then_primary_recovery(household):
@@ -596,3 +607,104 @@ async def test_tagged_fallback_replacement_then_primary_recovery(household):
     await invoke(household, "notify_until_acknowledged", message="recovered", **opts)
     await asyncio.gather(*manager._requests)
     assert list(manager.acknowledgements) == [("android", "door")]
+
+
+@pytest.mark.parametrize("old_backup", [False, True])
+@pytest.mark.parametrize("early_ack", [False, True])
+async def test_primary_retries_with_immediate_backup(
+    household, monkeypatch, old_backup, early_ack
+):
+    manager = household.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
+    if old_backup:
+        _, _, old = await start_backup_alert(household, device_id="android", tag="door")
+        await advance(manager, monkeypatch, old.created_at + 61)
+        assert manager.acknowledgements["tablet", "door"].options.message == "Open"
+    sent = []
+
+    async def send_alert(target, body):
+        if not sent:
+            sent.append("failed")
+            raise OSError("offline")
+        if body["message"] != "clear_notification":
+            sent.append((target.device_id, body["message"]))
+
+    manager._send = send_alert
+    result = await invoke(
+        household,
+        "notify_until_acknowledged",
+        device_id="android",
+        backup_device_id="tablet",
+        tag="door",
+        title="Test",
+        message="Updated",
+        max_attempts=3,
+        repeat_interval=60,
+    )
+    await asyncio.gather(*manager._requests)
+    assert result["devices"][0]["retry_scheduled"]
+    assert sent == ["failed", ("tablet", "Updated")]
+    backup = manager.acknowledgements["tablet", "door"]
+    if early_ack:
+        await manager._async_handle_action(
+            SimpleNamespace(data={"action": backup.action_token})
+        )
+        assert not manager.acknowledgements
+    for seconds in (61, 121, 181):
+        await advance(manager, monkeypatch, backup.created_at + seconds)
+    assert sent.count(("android", "Updated")) == (0 if early_ack else 2)
+    assert sent.count(("tablet", "Updated")) == (1 if early_ack else 3)
+    assert not manager.acknowledgements
+
+
+async def test_stop_one_retained_primary_preserves_others(household, monkeypatch):
+    _, manager, first = await start_backup_alert(
+        household, device_id=["android", "guest"], tag="multi"
+    )
+    await advance(manager, monkeypatch, first.created_at + 61)
+    await advance(manager, monkeypatch, first.created_at + 181)
+    assert len(manager.stale_acknowledgements) == 3
+    await invoke(
+        household, "stop_notify_until_acknowledged", session_id=first.session_id
+    )
+    await asyncio.gather(*manager._requests)
+    remaining = {
+        s.target.device_id: s.session_id
+        for s in manager.stale_acknowledgements.values()
+    }
+    assert remaining.keys() == {"guest", "tablet"}
+    await invoke(
+        household, "stop_notify_until_acknowledged", session_id=remaining["guest"]
+    )
+    await asyncio.gather(*manager._requests)
+    assert not manager.stale_acknowledgements
+
+
+async def test_unlinked_person_reports_setup_error_and_still_alerts_backup(
+    household, caplog
+):
+    household.states.async_all = lambda _: [State("person.sam", "home", {})]
+    result = await invoke(
+        household,
+        "notify_until_acknowledged",
+        person_entity_id="person.sam",
+        backup_device_id="tablet",
+        title="Secret title",
+        message="Secret body",
+    )
+    assert result["escalation_reason"] == "unlinked"
+    assert result["devices"][0]["device_id"] == "tablet"
+    assert "Primary alert selection failed" in caplog.text
+    assert "Secret" not in caplog.text
+
+
+async def test_stop_unknown_tag_leaves_explicit_clear_available(household):
+    result = await invoke(
+        household,
+        "stop_notify_until_acknowledged",
+        device_id="android",
+        tag="forgotten",
+    )
+    assert result["devices"] == []
+    assert not household.services.calls
+    await invoke(household, "clear_notification", device_id="android", tag="forgotten")
+    assert household.services.calls[-1][2]["message"] == "clear_notification"

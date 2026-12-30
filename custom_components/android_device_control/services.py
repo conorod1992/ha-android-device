@@ -97,12 +97,13 @@ from .notification_payloads import (
 from .notifications import (
     AcknowledgementOptions,
     NotificationManager,
+    PrimaryDispatchError,
     async_remove_notification_manager,
     get_notification_manager,
 )
 from .recipients import notification_recipients, recipient_key
 from .runtime import DISPATCH_CONTEXT
-from .sessions import AlertOrigin, ResponseGroup
+from .sessions import AcknowledgementSession, AlertOrigin, ResponseGroup
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -769,7 +770,8 @@ async def _dispatch_alerts(
     targets: list[AndroidTarget] | tuple[AndroidTarget, ...],
     options: AcknowledgementOptions,
     devices: list[dict[str, Any]],
-) -> None:
+) -> list[tuple[AcknowledgementSession, dict[str, Any]]]:
+    retries = []
     results = await asyncio.gather(
         *(manager.async_start_acknowledgement(target, options) for target in targets),
         return_exceptions=True,
@@ -782,6 +784,8 @@ async def _dispatch_alerts(
         }
         if isinstance(result, BaseException):
             item["error"] = str(result)
+            if isinstance(result, PrimaryDispatchError):
+                retries.append((result.session, item))
         else:
             item.update(
                 session_id=result.session_id,
@@ -794,21 +798,66 @@ async def _dispatch_alerts(
                     dispatched=False, retry_scheduled=True, error=result.initial_error
                 )
         devices.append(item)
+    return retries
+
+
+async def _start_fallback(
+    manager: NotificationManager,
+    options: AcknowledgementOptions,
+    origin: AlertOrigin,
+    devices: list[dict[str, Any]],
+    retries: list[tuple[AcknowledgementSession, dict[str, Any]]],
+) -> None:
+    """Start backups immediately and keep failed sends on their original schedule."""
+    fallback_options = replace(
+        options,
+        origin=replace(origin, backup=True, immediate=True),
+        backup_targets=(),
+        backup_after=0,
+        escalation_speech=False,
+    )
+    if options.group:
+        options.group.backup_started = True
+    await _dispatch_alerts(manager, options.backup_targets, fallback_options, devices)
+    for session, item in retries:
+        if await manager.async_retry_primary(session):
+            item.update(
+                retry_scheduled=True,
+                session_id=session.session_id,
+                group_id=origin.group_id,
+                tag=options.tag,
+                attempt=1,
+            )
 
 
 def _primary_targets(
     hass: HomeAssistant, data: dict[str, Any], has_backup: bool
-) -> tuple[list[AndroidTarget], list[dict[str, Any]]]:
+) -> tuple[list[AndroidTarget], list[dict[str, Any]], str | None]:
     try:
         ids = notification_recipients(hass, dict(data))
-    except vol.Invalid:
+    except vol.Invalid as err:
         if not has_backup or not any(
             data.get(k)
             for k in ("device_id", "person_entity_id", "area_id", "home_only")
         ):
             raise
-        return [], []
-    return _resolve_targets_independently(hass, ids, diagnostic=has_backup)
+        _LOGGER.warning(
+            "Primary alert selection failed (%s). Trying configured backups", err
+        )
+        return (
+            [],
+            [],
+            "unlinked"
+            if data.get("person_entity_id") or data.get("home_only")
+            else "unavailable",
+        )
+    targets, failures = _resolve_targets_independently(hass, ids, diagnostic=has_backup)
+    if failures and not targets:
+        _LOGGER.warning(
+            "All selected primary devices are unavailable. Trying configured backups"
+        )
+        return targets, failures, "unavailable"
+    return targets, failures, None if targets else "no_recipients"
 
 
 async def _async_notify_until_acknowledged(
@@ -818,7 +867,7 @@ async def _async_notify_until_acknowledged(
     data = dict(call.data)
     _validate_alert_options(data)
     has_backup = bool(data.get("backup_person") or data.get("backup_device_id"))
-    targets, devices = _primary_targets(hass, data, has_backup)
+    targets, devices, reason = _primary_targets(hass, data, has_backup)
     if not targets and not has_backup:
         return _device_response([])
     backups, backup_errors = _backup_recipients(hass, data, targets)
@@ -854,17 +903,10 @@ async def _async_notify_until_acknowledged(
         max_attempts=data["max_attempts"],
     )
     manager = get_notification_manager(hass, partial(_async_send, hass))
-    await _dispatch_alerts(manager, targets, options, devices)
+    retries = await _dispatch_alerts(manager, targets, options, devices)
     fallback = not any(item["dispatched"] for item in devices)
     if fallback and backups:
-        fallback_options = replace(
-            options,
-            origin=replace(origin, backup=True, immediate=True),
-            backup_targets=(),
-            backup_after=0,
-            escalation_speech=False,
-        )
-        await _dispatch_alerts(manager, backups, fallback_options, devices)
+        await _start_fallback(manager, options, origin, devices, retries)
     if not any(item["dispatched"] or item.get("retry_scheduled") for item in devices):
         if not devices:
             raise HomeAssistantError("No primary or backup recipient is available")
@@ -880,7 +922,7 @@ async def _async_notify_until_acknowledged(
         **(
             {
                 "escalated": True,
-                "escalation_reason": "dispatch_failed" if targets else "no_recipients",
+                "escalation_reason": reason or "dispatch_failed",
             }
             if fallback
             else {}

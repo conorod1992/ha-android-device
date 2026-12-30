@@ -121,7 +121,7 @@ class AlertOrigin:
         """Match a prior fallback only within the same explicit selection."""
         return bool(
             prior
-            and prior.immediate
+            and (prior.immediate or self.immediate)
             and prior.backup
             and not prior.generated_tag
             and not self.generated_tag
