@@ -13,7 +13,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.storage import Store
 
 from .card import async_setup_card
-from .const import CONF_ALERT_COUNT, CONF_DASHBOARD_DEVICES
+from .const import CONF_ALERT_COUNT, CONF_DASHBOARD_DEVICES, CONF_STOP_ALL
 from .notifications import STORE_KEY, STORE_VERSION, reload_cache_key
 from .services import async_register_services, async_unregister_services
 
@@ -28,6 +28,7 @@ class DashboardRuntime:
     platforms: tuple[Platform, ...] = ()
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     closing: bool = False
+    stop_all: bool = False
 
     async def async_refresh(
         self, hass: HomeAssistant, entry: ConfigEntry, *, reenabled: str | None = None
@@ -36,11 +37,14 @@ class DashboardRuntime:
         async with self.lock:
             selected = frozenset(entry.options.get(CONF_DASHBOARD_DEVICES, ()))
             count = entry.options.get(CONF_ALERT_COUNT, False)
-            platforms = (_PLATFORMS if selected else ()) + (
+            stop_all = entry.options.get(CONF_STOP_ALL, False)
+            buttons = (Platform.BUTTON,) if stop_all else ()
+            platforms = (_PLATFORMS if selected else buttons) + (
                 (Platform.SENSOR,) if count else ()
             )
             if self.closing or (
                 self.selected == selected
+                and self.stop_all == stop_all
                 and self.platforms == platforms
                 and reenabled not in selected
             ):
@@ -56,11 +60,16 @@ class DashboardRuntime:
                 if entity.domain == Platform.SENSOR:
                     if not count:
                         registry.async_remove(entity.entity_id)
+                elif (
+                    entity.unique_id == f"{entry.entry_id}:stop_all_alerts" and stop_all
+                ):
+                    continue
                 elif entity.unique_id.partition(":")[0] not in selected:
                     registry.async_remove(entity.entity_id)
             if platforms:
                 await hass.config_entries.async_forward_entry_setups(entry, platforms)
             self.platforms = platforms
+            self.stop_all = stop_all
             self.selected = selected
 
     async def async_unload(self, hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -95,7 +104,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         ):
             await runtime.async_refresh(hass, entry, reenabled=device_id)
 
-    if CONF_DASHBOARD_DEVICES in entry.options or CONF_ALERT_COUNT in entry.options:
+    if entry.options:
         await runtime.async_refresh(hass, entry)
     entry.async_on_unload(
         hass.bus.async_listen(dr.EVENT_DEVICE_REGISTRY_UPDATED, device_updated)

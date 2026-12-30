@@ -167,14 +167,16 @@ class AcknowledgementSession:
         """Allow one promised reminder when the last push missed the phone."""
         return self.options.max_attempts + int(self.extra_reminder)
 
-    def advance_schedule(self,now:float)->None:
+    def advance_schedule(self, now: float) -> None:
         """Skip missed attempts but honor a pending reminder after downtime."""
-        if self.snoozed and self.expires_at <= now < self.created_at+SESSION_TTL:
-            self.next_slot=self.slot_limit-1
-            self.schedule_shift+=now-self.next_due
+        if self.snoozed and self.expires_at <= now < self.created_at + SESSION_TTL:
+            self.next_slot = self.slot_limit - 1
+            self.schedule_shift += now - self.next_due
             return
-        elapsed=(now-self.created_at-self.schedule_shift)/self.options.repeat_interval
-        self.next_slot=max(self.next_slot,int(elapsed))
+        elapsed = (
+            now - self.created_at - self.schedule_shift
+        ) / self.options.repeat_interval
+        self.next_slot = max(self.next_slot, int(elapsed))
 
     def offer_snooze(self, now: float) -> None:
         """Journal only buttons offered before the final attempt."""

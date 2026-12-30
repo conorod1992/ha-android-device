@@ -16,6 +16,7 @@ from custom_components.android_device_control.audio import audio_entity_id
 from custom_components.android_device_control.const import (
     CONF_ALERT_COUNT,
     CONF_DASHBOARD_DEVICES,
+    CONF_STOP_ALL,
     DATA_NOTIFICATION_MANAGER,
     DOMAIN,
 )
@@ -46,6 +47,7 @@ async def test_dashboard_options_default_empty_and_reject_wear_devices(monkeypat
     assert form["data_schema"]({}) == {
         CONF_DASHBOARD_DEVICES: [],
         CONF_ALERT_COUNT: False,
+        CONF_STOP_ALL: False,
     }
     invalid = await flow.async_step_init({CONF_DASHBOARD_DEVICES: ["watch"]})
     assert invalid["errors"][CONF_DASHBOARD_DEVICES] == "unsupported_device"
@@ -53,6 +55,7 @@ async def test_dashboard_options_default_empty_and_reject_wear_devices(monkeypat
     assert selected["data"] == {
         CONF_DASHBOARD_DEVICES: ["phone"],
         CONF_ALERT_COUNT: False,
+        CONF_STOP_ALL: False,
     }
 
 
@@ -421,3 +424,37 @@ async def test_device_reenable_reload_preserves_default_alerts(
     )
     assert len(calls) == 2
     assert "Hidden" not in json.dumps(await after._store.async_load())
+
+
+async def test_global_stop_button_standalone_and_with_phone(configured):
+    hass, config, phone, _ = configured
+    registry = er.async_get(hass)
+    hass.config_entries.async_update_entry(config, options={CONF_STOP_ALL: True})
+    await hass.async_block_till_done()
+    (button,) = er.async_entries_for_config_entry(registry, config.entry_id)
+    assert button.device_id is None
+    for tag in ("water", "door"):
+        await hass.services.async_call(
+            DOMAIN,
+            "notify_until_acknowledged",
+            {"device_id": phone.id, "title": "Test", "message": "Test", "tag": tag},
+            blocking=True,
+        )
+    ended = []
+    remove = hass.bus.async_listen(f"{DOMAIN}_notification_ended", ended.append)
+    await hass.services.async_call(
+        "button", "press", {"entity_id": button.entity_id}, blocking=True
+    )
+    await hass.async_block_till_done()
+    remove()
+    assert sorted((event.data["tag"], event.data["reason"]) for event in ended) == [
+        ("door", "stopped"),
+        ("water", "stopped"),
+    ]
+    assert hass.data[DOMAIN][DATA_NOTIFICATION_MANAGER].alert_count == 0
+    for enabled in (True, False):
+        hass.config_entries.async_update_entry(
+            config, options={CONF_DASHBOARD_DEVICES: [phone.id], CONF_STOP_ALL: enabled}
+        )
+        await hass.async_block_till_done()
+        assert bool(registry.async_get(button.entity_id)) is enabled

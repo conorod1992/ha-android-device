@@ -17,6 +17,7 @@ from homeassistant.helpers.typing import ConfigType
 from .const import (
     EVENT_NOTIFICATION_ACKNOWLEDGED,
     EVENT_NOTIFICATION_ACTION,
+    EVENT_NOTIFICATION_ENDED,
     EVENT_NOTIFICATION_EXPIRED,
     EVENT_NOTIFICATION_RECEIVED,
     EVENT_NOTIFICATION_SNOOZED,
@@ -112,6 +113,16 @@ class SnoozedTrigger(NotificationTrigger):
     description = "Android alert snoozed"
 
 
+class EndedTrigger(NotificationTrigger):
+    """A managed alert was deliberately stopped or replaced."""
+
+    event_type = EVENT_NOTIFICATION_ENDED
+    description = "Android alert stopped or replaced"
+    filters = _COMMON_FILTERS | {
+        vol.Optional("reason"): vol.In({"stopped", "replaced"})
+    }
+
+
 class ExpiredTrigger(NotificationTrigger):
     """A managed alert stopped repeating without an acknowledgement."""
 
@@ -131,5 +142,6 @@ async def async_get_triggers(_hass: HomeAssistant) -> dict[str, type[Trigger]]:
         "notification_received": ReceivedTrigger,
         "notification_acknowledged": AcknowledgedTrigger,
         "notification_snoozed": SnoozedTrigger,
+        "notification_ended": EndedTrigger,
         "notification_expired": ExpiredTrigger,
     }

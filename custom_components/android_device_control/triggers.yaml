@@ -34,3 +34,15 @@ notification_expired:
             - attempts_exhausted
             - deadline_reached
             - restart
+
+notification_ended:
+  fields:
+    device_id: *device_filter
+    tag: *tag_filter
+    reason:
+      selector:
+        select:
+          translation_key: end_reason
+          options:
+            - stopped
+            - replaced

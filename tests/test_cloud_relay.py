@@ -11,6 +11,7 @@ import pytest
 
 from custom_components.android_device_control import find_phone, notifications
 from custom_components.android_device_control.const import (
+    EVENT_NOTIFICATION_ENDED,
     EVENT_NOTIFICATION_RECEIVED,
     NOTIFICATION_CONFIRMATION_KEY,
 )
@@ -72,8 +73,12 @@ async def test_official_cloud_transform_round_trip(monkeypatch):
     confirmed = await manager.async_send_confirmed(
         PHONE, notification_payload({"message": "Check"}, urgent=True), None
     )
+    group = notifications.ResponseGroup(
+        transient=True, deadline=asyncio.get_running_loop().time() + 600
+    )
     prompt = await manager.async_prompt(
         PHONE,
+        group=group,
         title="Question",
         message="Respond",
         tag=None,
@@ -109,6 +114,10 @@ async def test_official_cloud_transform_round_trip(monkeypatch):
             PHONE, ack_options(repeat_interval=300, snooze_duration=600)
         )
     await manager.async_stop_acknowledgement(PHONE, "door")
+    name, ended = hass.bus.fired.pop()
+    assert name == EVENT_NOTIFICATION_ENDED
+    assert ended["reason"] == "stopped"
+    assert ended["tag"] == "door"
     await manager.async_deliver_display(
         PHONE,
         notification_payload(
@@ -129,15 +138,7 @@ async def test_official_cloud_transform_round_trip(monkeypatch):
         clear,
         custom,
     ) = await _transform(recorder)
-    assert alert["data"]["action_2_title"] == "Remind me in 10 min"
-    assert alert["android"] == {"ttl": 300_000, "priority": "high"}
-    assert clear["android"] == {"ttl": 86_400_000, "priority": "high"}
-    assert custom["android"] == {"ttl": 120_000, "priority": "high"}
-    assert urgent["android"] == {"ttl": 3_600_000, "priority": "high"}
-    for result in (wake, torch, control, speech):
-        assert result["android"] == {"ttl": 1, "priority": "high"}
-    assert "command" not in wake["data"]
-    assert reply["data"]["action_1_behavior"] == "textInput"
+    _check_delivery(alert,clear,custom,urgent,reply,wake,torch,control,speech)
     for result in (urgent, reply):
         data = result["data"]
         assert NOTIFICATION_CONFIRMATION_KEY not in data
@@ -197,3 +198,16 @@ async def test_cloud_receipts_cannot_cross_sessions_or_devices():
         )
     assert [data["session_id"] for _, data in hass.bus.fired] == [two.session_id]
     assert list(manager.confirmations) == [one.session_id]
+
+
+def _check_delivery(alert,clear,custom,urgent,reply,wake,torch,control,speech):
+    assert alert["data"]["action_2_title"] == "Remind me in 10 min"
+    assert alert["android"] == {"ttl": 300_000, "priority": "high"}
+    assert clear["android"] == {"ttl": 86_400_000, "priority": "high"}
+    assert custom["android"] == {"ttl": 120_000, "priority": "high"}
+    assert urgent["android"] == {"ttl": 3_600_000, "priority": "high"}
+    for result in (wake, torch, control, speech):
+        assert result["android"] == {"ttl": 1, "priority": "high"}
+    assert "command" not in wake["data"]
+    assert 590_000 < reply["android"]["ttl"] <= 600_000
+    assert reply["data"]["action_1_behavior"] == "textInput"

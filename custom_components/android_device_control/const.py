@@ -4,6 +4,7 @@ DOMAIN = "android_device_control"
 
 ATTR_DEVICE_ID = "device_id"
 CONF_DASHBOARD_DEVICES = "dashboard_devices"
+CONF_STOP_ALL = "stop_all_alerts"
 CONF_ALERT_COUNT = "alert_count"
 SIGNAL_ALERT_COUNT = f"{DOMAIN}_alert_count"
 

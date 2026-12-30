@@ -54,6 +54,8 @@ async def test_editor_descriptions_and_trigger_dispatch(automation):
         options = {"device_id": "phone", "tag": "water"}
         if name == "notification_action":
             options["action_id"] = "yes"
+        if name == "notification_ended":
+            options["reason"] = "replaced"
         if name == "notification_expired":
             options["reason"] = "attempts_exhausted"
         config = await trigger.async_validate_trigger_config(

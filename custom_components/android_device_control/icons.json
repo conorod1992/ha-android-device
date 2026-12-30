@@ -10,6 +10,7 @@
     "notify_image": {"service": "mdi:image-outline", "sections": {"delivery_options": "mdi:tune", "appearance": "mdi:palette-outline", "recipients": "mdi:account-group"}},
     "notify_live_update": {"service": "mdi:update", "sections": {"delivery_options": "mdi:tune", "appearance": "mdi:palette-outline", "recipients": "mdi:account-group"}},
     "notify_until_acknowledged": {"service": "mdi:bell-badge-outline", "sections": {"repeat_options": "mdi:tune", "recipients": "mdi:account-group"}},
+    "stop_all_alerts": "mdi:bell-off",
     "list_active_alerts": "mdi:bell-check-outline",
     "stop_notify_until_acknowledged": {"service": "mdi:bell-off-outline", "sections": {"recipients": "mdi:account-group"}},
     "share_text": "mdi:share-variant-outline",
@@ -87,6 +88,7 @@
     "notification_snoozed": {
       "trigger": "mdi:alarm-snooze"
     },
+    "notification_ended": {"trigger": "mdi:bell-off"},
     "notification_expired": {
       "trigger": "mdi:bell-alert"
     }
@@ -98,6 +100,7 @@
       }
     },
     "button": {
+      "stop_all_alerts": {"default": "mdi:bell-off"},
       "find_phone": {
         "default": "mdi:cellphone-sound"
       }
