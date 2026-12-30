@@ -141,12 +141,18 @@ def _record_dispatch(
 
 
 class PrimaryDispatchError(HomeAssistantError):
-    """Preserve a failed first attempt until a backup takes ownership."""
+    """Preserve the failed attempt and its prior owner until sibling sends settle."""
 
-    def __init__(self, session: AcknowledgementSession, reason: Exception) -> None:
+    def __init__(
+        self,
+        session: AcknowledgementSession,
+        reason: Exception,
+        previous: AcknowledgementSession | None,
+    ) -> None:
         """Keep the original schedule for bounded retries."""
         super().__init__(str(reason))
         self.session = session
+        self.previous = previous
 
 
 class NotificationManager:
@@ -841,8 +847,15 @@ class NotificationManager:
             await self._send_acknowledgement_attempt(session)
         except Exception as err:
             options = session.options
-            if options.backup_targets and not session.target.wear_os:
-                raise PrimaryDispatchError(session, err) from err
+            if (
+                options.origin
+                and not options.origin.backup
+                and not session.target.wear_os
+                and session.next_slot < options.max_attempts
+            ):
+                raise PrimaryDispatchError(
+                    session, err, self.acknowledgements.get(session.key)
+                ) from err
             if (
                 not options.origin
                 or not options.origin.backup
@@ -969,21 +982,35 @@ class NotificationManager:
                 await asyncio.gather(old.task, return_exceptions=True)
         return session
 
-    async def async_retry_primary(self, session: AcknowledgementSession) -> bool:
-        """Rejoin a live fallback at the next original slot, without a second send."""
+    def _retry_has_live_peer(
+        self, session: AcknowledgementSession, *, require_success: bool
+    ) -> bool:
+        """Match this invocation even when each phone answers independently."""
+        origin = session.options.origin
+        return bool(
+            origin
+            and any(
+                owner.options.origin
+                and owner.options.origin.group_id == origin.group_id
+                and not owner.stop_requests
+                and (not require_success or owner.initial_error is None)
+                for owner in self.acknowledgements.values()
+            )
+        )
+
+    async def async_retry_primary(self, failure: PrimaryDispatchError) -> bool:
+        """Rejoin a live alert at the next original slot, without a second send."""
+        session = failure.session
         group = session.options.group
         async with self._ack_locks.get(session.key):
             if (
                 self._closing
-                or not group
-                or group.winner
-                or not any(
-                    owner.options.group is group and not owner.stop_requests
-                    for owner in self.acknowledgements.values()
+                or (group and group.winner)
+                or not self._retry_has_live_peer(
+                    session, require_success=failure.previous is not None
                 )
+                or not self._retry_slot_available(failure)
             ):
-                return False
-            if not self._retry_slot_available(session):
                 return False
             old = self.acknowledgements.get(session.key)
             if old:
@@ -991,10 +1018,12 @@ class NotificationManager:
                 if old.task:
                     old.task.cancel()
             session.attempts_sent = 1
+            session.initial_error = str(failure)
             session.available_snoozes.clear()
-            session.options = replace(
-                session.options, backup_targets=(), backup_after=0
-            )
+            if group and group.backup_started:
+                session.options = replace(
+                    session.options, backup_targets=(), backup_after=0
+                )
             self._forget_late_actions(session.key, "replaced")
             self.acknowledgements[session.key] = session
             self._report_replacement(old, session)
@@ -1002,28 +1031,41 @@ class NotificationManager:
             await self._async_save()
             return True
 
-    def _retry_slot_available(self, session: AcknowledgementSession) -> bool:
-        """Never displace another automation or a newer delivery."""
+    def _retry_slot_available(self, failure: PrimaryDispatchError) -> bool:
+        """Only replace the matching primary seen under lock at dispatch failure."""
+        session, previous = failure.session, failure.previous
         key = session.key
         if any(
             (p.target.device_id, p.display_tag) == key for p in self.prompts.values()
+        ) or any(s.key == key for s in self.stale_acknowledgements.values()):
+            return False
+        if current := self.acknowledgements.get(key):
+            origin = session.options.origin
+            prior = current.options.origin
+            return bool(
+                current is previous
+                and not current.stop_requests
+                and origin
+                and prior
+                and not prior.backup
+                and not prior.generated_tag
+                and not origin.generated_tag
+                and prior.selection == origin.selection
+                and (
+                    not current.options.group
+                    or current.options.group.winner in (None, "replaced")
+                )
+            )
+        # A successful backup can already have retired the previous group.
+        # An explicit stop or acknowledgement must not resurrect its slot.
+        if previous and not (
+            previous.options.group and previous.options.group.winner == "replaced"
         ):
             return False
-        if key in self.acknowledgements:
-            owners = [StaleAcknowledgement.from_session(self.acknowledgements[key])]
-        else:
-            occupied = self.acknowledgements.keys() | {
-                s.key for s in self._pending_acknowledgements.values()
-            }
-            if len(occupied) >= MAX_PERSISTED_ACKNOWLEDGEMENTS:
-                return False
-            owners = [s for s in self.stale_acknowledgements.values() if s.key == key]
-        return all(
-            s.created_at <= session.created_at
-            and s.group
-            and s.group.winner == "replaced"
-            for s in owners
-        )
+        occupied = self.acknowledgements.keys() | {
+            s.key for s in self._pending_acknowledgements.values()
+        }
+        return len(occupied) < MAX_PERSISTED_ACKNOWLEDGEMENTS
 
     def _report_replacement(
         self, old: AcknowledgementSession | None, new: AcknowledgementSession

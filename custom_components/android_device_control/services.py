@@ -103,7 +103,7 @@ from .notifications import (
 )
 from .recipients import notification_recipients, recipient_key
 from .runtime import DISPATCH_CONTEXT
-from .sessions import AcknowledgementSession, AlertOrigin, ResponseGroup
+from .sessions import AlertOrigin, ResponseGroup
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -770,7 +770,7 @@ async def _dispatch_alerts(
     targets: list[AndroidTarget] | tuple[AndroidTarget, ...],
     options: AcknowledgementOptions,
     devices: list[dict[str, Any]],
-) -> list[tuple[AcknowledgementSession, dict[str, Any]]]:
+) -> list[tuple[PrimaryDispatchError, dict[str, Any]]]:
     retries = []
     results = await asyncio.gather(
         *(manager.async_start_acknowledgement(target, options) for target in targets),
@@ -785,7 +785,7 @@ async def _dispatch_alerts(
         if isinstance(result, BaseException):
             item["error"] = str(result)
             if isinstance(result, PrimaryDispatchError):
-                retries.append((result.session, item))
+                retries.append((result, item))
         else:
             item.update(
                 session_id=result.session_id,
@@ -806,9 +806,8 @@ async def _start_fallback(
     options: AcknowledgementOptions,
     origin: AlertOrigin,
     devices: list[dict[str, Any]],
-    retries: list[tuple[AcknowledgementSession, dict[str, Any]]],
 ) -> None:
-    """Start backups immediately and keep failed sends on their original schedule."""
+    """Start backups immediately when all primary sends failed."""
     fallback_options = replace(
         options,
         origin=replace(origin, backup=True, immediate=True),
@@ -819,13 +818,21 @@ async def _start_fallback(
     if options.group:
         options.group.backup_started = True
     await _dispatch_alerts(manager, options.backup_targets, fallback_options, devices)
-    for session, item in retries:
-        if await manager.async_retry_primary(session):
+
+
+async def _schedule_primary_retries(
+    manager: NotificationManager,
+    retries: list[tuple[PrimaryDispatchError, dict[str, Any]]],
+    origin: AlertOrigin,
+) -> None:
+    for failure, item in retries:
+        if await manager.async_retry_primary(failure):
+            session = failure.session
             item.update(
                 retry_scheduled=True,
                 session_id=session.session_id,
                 group_id=origin.group_id,
-                tag=options.tag,
+                tag=session.options.tag,
                 attempt=1,
             )
 
@@ -906,7 +913,8 @@ async def _async_notify_until_acknowledged(
     retries = await _dispatch_alerts(manager, targets, options, devices)
     fallback = not any(item["dispatched"] for item in devices)
     if fallback and backups:
-        await _start_fallback(manager, options, origin, devices, retries)
+        await _start_fallback(manager, options, origin, devices)
+    await _schedule_primary_retries(manager, retries, origin)
     if not any(item["dispatched"] or item.get("retry_scheduled") for item in devices):
         if not devices:
             raise HomeAssistantError("No primary or backup recipient is available")

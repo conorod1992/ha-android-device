@@ -708,3 +708,186 @@ async def test_stop_unknown_tag_leaves_explicit_clear_available(household):
     assert not household.services.calls
     await invoke(household, "clear_notification", device_id="android", tag="forgotten")
     assert household.services.calls[-1][2]["message"] == "clear_notification"
+
+
+@pytest.mark.parametrize("backup", [False, True])
+@pytest.mark.parametrize("shared", [False, True])
+async def test_partial_primary_recovery(household, monkeypatch, backup, shared):
+    manager = household.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
+    calls = []
+
+    async def send_alert(target, body):
+        if body["message"] == "clear_notification":
+            return
+        calls.append(target.device_id)
+        if calls == ["android"]:
+            raise OSError("offline")
+
+    manager._send = send_alert
+    result = await invoke(
+        household,
+        "notify_until_acknowledged",
+        device_id=["android", "guest"],
+        title="T",
+        message="Updated",
+        tag="door",
+        repeat_interval=60,
+        max_attempts=3,
+        first_response_wins=shared,
+        **({"backup_device_id": "tablet"} if backup else {}),
+    )
+    failed, working = result["devices"]
+    assert not failed["dispatched"]
+    assert failed["retry_scheduled"]
+    assert working["dispatched"]
+    assert not result.get("escalated")
+    assert calls == ["android", "guest"]
+    first = manager.acknowledgements["android", "door"]
+    await advance(manager, monkeypatch, first.created_at + 61)
+    assert calls.count("android") == 2
+    assert "tablet" not in calls
+    await manager._async_handle_action(
+        SimpleNamespace(data={"action": first.action_token})
+    )
+    assert bool(manager.acknowledgements) == (not shared and not backup)
+    await advance(manager, monkeypatch, first.created_at + 121)
+    assert "tablet" not in calls
+
+
+async def test_same_selection_replaces_offline_primary_before_old_backup(
+    household, monkeypatch
+):
+    manager = household.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
+    _, _, old = await start_backup_alert(household, device_id="android", tag="door")
+    calls = []
+
+    async def fail_once(target, body):
+        calls.append((target.device_id, body["message"]))
+        if len(calls) == 1:
+            raise OSError("offline")
+
+    manager._send = fail_once
+    result = await invoke(
+        household,
+        "notify_until_acknowledged",
+        device_id="android",
+        backup_device_id="tablet",
+        tag="door",
+        title="Test",
+        message="Updated",
+        max_attempts=3,
+        repeat_interval=60,
+    )
+    assert result["devices"][0]["retry_scheduled"]
+    assert old.stop_event.is_set()
+    new = manager.acknowledgements[old.key]
+    await manager._async_handle_action(
+        SimpleNamespace(data={"action": old.action_token})
+    )
+    await advance(manager, monkeypatch, new.created_at + 61)
+    assert calls.count(("android", "Updated")) == 2
+    assert all(message == "Updated" for _, message in calls)
+    await manager._async_handle_action(
+        SimpleNamespace(data={"action": new.action_token})
+    )
+    assert not manager.acknowledgements
+
+
+@pytest.mark.parametrize("change", ["stop", "replace", "selection", "failed_backup"])
+async def test_delayed_retry_cannot_clobber_other_owners(household, change):
+    manager = household.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
+    selection = (
+        {"person_entity_id": "person.alice"}
+        if change == "selection"
+        else {"device_id": "android"}
+    )
+    _, _, old = await start_backup_alert(household, **selection, tag="door")
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def send(target, body):
+        if body["message"] != "Updated":
+            return
+        if target.device_id == "android" or change == "failed_backup":
+            raise OSError("offline")
+        entered.set()
+        await release.wait()
+
+    manager._send = send
+    async with asyncio.timeout(3):
+        task = asyncio.create_task(
+            invoke(
+                household,
+                "notify_until_acknowledged",
+                device_id="android",
+                backup_device_id="tablet",
+                tag="door",
+                title="Test",
+                message="Updated",
+                max_attempts=3,
+                repeat_interval=60,
+            )
+        )
+        try:
+            if change != "failed_backup":
+                await entered.wait()
+            if change == "stop":
+                await invoke(
+                    household,
+                    "stop_notify_until_acknowledged",
+                    session_id=old.session_id,
+                )
+            if change == "replace":
+                await invoke(
+                    household,
+                    "notify_until_acknowledged",
+                    device_id="android",
+                    tag="door",
+                    title="Test",
+                    message="Newest",
+                )
+        finally:
+            release.set()
+        result = await task
+    assert not result["devices"][0].get("retry_scheduled")
+    if change == "stop":
+        assert old.key not in manager.acknowledgements
+    elif change == "replace":
+        assert manager.acknowledgements[old.key].options.message == "Newest"
+    else:
+        assert manager.acknowledgements[old.key] is old
+
+
+async def test_shared_answer_during_partial_failure_cannot_revive_group(household):
+    manager = household.data[DOMAIN][DATA_NOTIFICATION_MANAGER]
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def send(target, body):
+        if target.device_id == "guest":
+            entered.set()
+            await release.wait()
+            raise OSError("offline")
+
+    manager._send = send
+    async with asyncio.timeout(3):
+        task = asyncio.create_task(
+            invoke(
+                household,
+                "notify_until_acknowledged",
+                device_id=["android", "guest"],
+                first_response_wins=True,
+                tag="door",
+                title="Test",
+                message="Updated",
+            )
+        )
+        try:
+            await entered.wait()
+            first = manager.acknowledgements["android", "door"]
+            await manager._async_handle_action(
+                SimpleNamespace(data={"action": first.action_token})
+            )
+        finally:
+            release.set()
+        result = await task
+    assert not result["devices"][-1].get("retry_scheduled")
+    assert not manager.acknowledgements
