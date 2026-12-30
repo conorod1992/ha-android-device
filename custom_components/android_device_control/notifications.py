@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
+from math import ceil
 from typing import Any
 from uuid import uuid4
 
@@ -582,6 +583,7 @@ class NotificationManager:
                     "device_id": target.device_id,
                     "device_name": target.device_name,
                     "session_id": session_id,
+                    "dispatched": None,
                     "received": False if confirm_delivery else None,
                     "latency_ms": None,
                 }
@@ -594,11 +596,17 @@ class NotificationManager:
                 {"title": title, "message": message, "data": notification_data},
                 prompt=session,
             )
+            if waiting:
+                waiting.deliveries[target.device_id]["dispatched"] = True
             session.pending = False
             if session.closed:
                 await self._async_close_prompt(session)
             ensure_running(self._closing)
-        except (Exception, asyncio.CancelledError):
+        except (Exception, asyncio.CancelledError) as err:
+            if waiting:
+                waiting.deliveries[target.device_id].update(
+                    dispatched=False, received=None, error=str(err)
+                )
             self.prompts.pop(session_id, None)
             self.confirmations.pop(session_id, None)
             await self._async_save()
@@ -676,6 +684,15 @@ class NotificationManager:
             ensure_running(self._closing)
             if prompt.closed or (prompt.group and prompt.group.winner):
                 raise HomeAssistantError("Question already closed")
+            if prompt.group and prompt.group.deadline is not None:
+                remaining = prompt.group.deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    raise HomeAssistantError("Question timed out before dispatch")
+                body["data"].update(
+                    priority="high",
+                    ttl=max(1, int(remaining * 1000)),
+                    timeout=ceil(remaining),
+                )
         await self._send(target, body)
 
     def _retire_prompts(self, key: tuple[str, str]) -> bool:

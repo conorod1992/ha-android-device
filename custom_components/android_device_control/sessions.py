@@ -38,6 +38,7 @@ class ResponseGroup:
     group_id: str = field(default_factory=lambda: uuid4().hex)
     winner: str | None = None
     transient: bool = False
+    deadline: float | None = None
     backup_started: bool = False
     backup_plan: BackupPlan | None = None
     deliveries: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -183,12 +184,9 @@ class AcknowledgementSession:
         options = self.options
         interval = options.repeat_interval
         window = options.expires_after or interval
-        if (
-            options.expires_after
-            and self.next_slot == options.max_attempts
-            and not options.clear_on_expiry
-        ):
+        if self.next_slot == options.max_attempts and not options.clear_on_expiry:
             # A retained final button remains usable after repeats end.
+            window = options.expires_after or 3600
             until = self.created_at + SESSION_TTL
         else:
             until = min(

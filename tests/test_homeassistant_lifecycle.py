@@ -366,7 +366,7 @@ async def test_script_waiter_catches_response_inside_send(
         if "actions" not in data:
             return
         assert data["timeout"] == 10
-        assert data["ttl"] == 1
+        assert 8000 < data["ttl"] <= 10000
         assert data["priority"] == "high"
         answer = {
             "action": data["actions"][0]["action"],
@@ -778,9 +778,11 @@ async def test_plain_text_does_not_dispatch_commands(server, service, message):
     assert not manager.prompts
 
 
-@pytest.mark.parametrize("confirm", [True, False])
+@pytest.mark.parametrize(
+    ("confirm", "fail"), [(True, False), (False, False), (True, True)]
+)
 async def test_question_timeout_reports_only_its_own_receipts(
-    server, tmp_path, monkeypatch, confirm
+    server, tmp_path, monkeypatch, confirm, fail
 ):
     hass, calls = server
     tablet = AndroidTarget("tablet", "Tablet", "webhook-tablet", "mobile_app_tablet")
@@ -797,6 +799,8 @@ async def test_question_timeout_reports_only_its_own_receipts(
             return
         calls.append(call)
         data = call.data["data"]
+        if fail and call.service == tablet.notify_service:
+            raise OSError("offline")
         if not confirm:
             return
         hass.bus.async_fire(
@@ -828,7 +832,11 @@ async def test_question_timeout_reports_only_its_own_receipts(
     assert result["received"] is (True if confirm else None)
     first, second = result["devices"]
     assert first["received"] is (True if confirm else None)
-    assert second["received"] is (False if confirm else None)
+    assert first["dispatched"]
+    assert second["dispatched"] is not fail
+    if fail:
+        assert "offline" in second["error"]
+    assert second["received"] is (False if confirm and not fail else None)
     assert second["latency_ms"] is None
     if confirm:
         assert first["latency_ms"] >= 0

@@ -29,7 +29,6 @@ from .commands import (
     COMMON_APPS,
     DND_MODES,
     HIGH_ACCURACY_MODES,
-    IMMEDIATE_DELIVERY,
     MEDIA_COMMANDS,
     PERSISTENT_MODES,
     RESERVED_NOTIFICATION_MESSAGES,
@@ -571,7 +570,11 @@ async def _async_ask_and_wait(hass: HomeAssistant, call: ServiceCall) -> dict[st
     selected = notification_recipients(hass, dict(call.data))
     if not selected:
         return {"status": "no_recipients", "devices": []}
-    group = ResponseGroup(transient=True)
+    group = ResponseGroup(
+        transient=True,
+        deadline=asyncio.get_running_loop().time()
+        + call.data["timeout"].total_seconds(),
+    )
     manager = get_notification_manager(hass, partial(_async_send, hass))
     timeout = call.data["timeout"].total_seconds()
     try:
@@ -589,6 +592,7 @@ async def _async_ask_and_wait(hass: HomeAssistant, call: ServiceCall) -> dict[st
                         {
                             "device_id": key,
                             "session_id": None,
+                            "dispatched": None,
                             "received": None,
                             "latency_ms": None,
                         },
@@ -650,8 +654,14 @@ async def _async_prompt(
         raise vol.Invalid("Use either multiple replies or first response wins")
     actions = _prompt_actions(service, data)
     presentation = presentation_data(data)
-    if group and group.transient:
-        presentation.update(IMMEDIATE_DELIVERY)
+    if group:
+        for failure in devices:
+            group.deliveries[failure["device_id"]] = {
+                **failure,
+                "received": None,
+                "session_id": None,
+                "latency_ms": None,
+            }
     manager = get_notification_manager(hass, partial(_async_send, hass))
     results = await asyncio.gather(
         *(

@@ -207,7 +207,7 @@ async def test_backup_waiting_on_another_tag_owner_skips_missed_slot(monkeypatch
         sent = [body for t, body in recorder.calls if t == BACKUP]
         assert len(sent) == 1
         assert sent[0]["data"]["channel"] == "Loud"
-        assert sent[0]["data"]["ttl"] == 37_000
+        assert sent[0]["data"]["ttl"] == 3_600_000
         joined = manager.acknowledgements[(BACKUP.device_id, "door")]
         assert joined.attempts_sent == 1
         assert joined.next_due == first.expires_at
